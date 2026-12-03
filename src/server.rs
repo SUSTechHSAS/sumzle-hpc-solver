@@ -306,17 +306,13 @@ async fn solve_stream_handler(
     let cancelled = Arc::new(AtomicBool::new(false));
     let writer_flag = Arc::clone(&cancelled);
     tokio::task::spawn_blocking(move || {
-        // Buffer the per-line NDJSON writes into ~8 KB chunks before they hit the
-        // channel. `solve_to_writer` writes one solution per `write` call, which
-        // unbuffered would mean thousands of tiny `Vec<u8>` allocations and
-        // `blocking_send`s (one per solution) plus an HTTP chunk each. `BufWriter`
-        // coalesces them, cutting allocation/contention/chunking overhead. The
-        // final `BufWriter` flush is guaranteed by `solve_to_writer`, which calls
-        // `flush()?` on the writer before returning (see `parallel.rs`).
-        let writer = std::io::BufWriter::new(ChannelWriter {
+        // `solve_to_writer` already batches output into 64-512 KiB buffers on a
+        // dedicated writer thread before calling `write_all`, so forward chunks
+        // straight to `ChannelWriter` without a redundant 8 KiB `BufWriter`.
+        let writer = ChannelWriter {
             tx,
             cancelled: writer_flag,
-        });
+        };
         let parallel = ParallelSolver::new(solver, Some(num_threads));
         // Errors here are almost always the client disconnecting; the stream is
         // already closing, so there is nothing further to report. Dropping the

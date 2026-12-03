@@ -1,10 +1,10 @@
 //! Multi-core parallel solver using Rayon
 
-use crate::solver::{CountSink, JsonlSink, SolutionSink, Solver, TopNSink};
+use crate::mitm;
+use crate::solver::{CountSink, SolutionSink, Solver, TopNSink};
 use rayon::prelude::*;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Live progress of a parallel solve, shared between the Rayon worker threads
 /// (which bump `done` as each prefix branch finishes) and an outside observer
@@ -60,17 +60,17 @@ impl Progress {
     }
 
     #[inline]
-    fn add_total(&self, n: u64) {
+    pub(crate) fn add_total(&self, n: u64) {
         self.total.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    fn set_phase(&self, p: u8) {
+    pub(crate) fn set_phase(&self, p: u8) {
         self.phase.store(p, Ordering::Relaxed);
     }
 
     #[inline]
-    fn inc_done(&self) {
+    pub(crate) fn inc_done(&self) {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -231,47 +231,60 @@ impl ParallelSolver {
         writer: W,
         cancelled: &AtomicBool,
     ) -> std::io::Result<(u64, u64)> {
+        let len = self.solver.length;
+        if self.solver.is_unconstrained() && (3..=2 * mitm::MAX_MITM_HALF + 2).contains(&len) {
+            return self.run_in_pool(|| {
+                mitm::solve_streaming_mitm(len, self.num_threads, writer, cancelled)
+            });
+        }
+
         let (branches, eager_results, eager_searched) = self.collect_branches();
 
-        let writer = Mutex::new(writer);
+        self.run_in_pool(|| {
+            mitm::with_pooled_writer(writer, len, self.num_threads, cancelled, |wh| {
+                // Eager `=` solutions found during branch collection.
+                let mut esink = wh.make_sink();
+                for sol in &eager_results {
+                    esink.write_single_expr(sol.as_bytes());
+                }
+                let eager_written = esink.finish();
 
-        // Eager `=` solutions found during branch collection.
-        let mut esink = JsonlSink::new(&writer);
-        for sol in &eager_results {
-            esink.accept(sol.as_bytes());
-        }
-        let eager_written = esink.finish()?;
+                if wh.is_stopped() {
+                    return (eager_written, eager_searched);
+                }
 
-        let (branch_written, branch_searched): (u64, u64) = self.run_in_pool(|| {
-            branches
-                .par_iter()
-                .map(|branch| {
-                    // Stop early if the client has gone away.
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Ok((0u64, 0u64));
-                    }
-                    let mut sink = JsonlSink::new(&writer);
-                    let searched = self.solver.solve_from_prefix_into(branch, &mut sink);
-                    sink.finish().map(|written| (written, searched))
-                })
-                .reduce(
-                    || Ok((0u64, 0u64)),
-                    |a, b| match (a, b) {
-                        (Ok((wa, sa)), Ok((wb, sb))) => Ok((wa + wb, sa + sb)),
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                    },
+                let next_idx = AtomicUsize::new(0);
+                let num_workers = self.num_threads.min(branches.len()).max(1);
+                let (branch_written, branch_searched) = if branches.is_empty() {
+                    (0u64, 0u64)
+                } else {
+                    (0..num_workers)
+                        .into_par_iter()
+                        .map(|_| {
+                            let mut sink = wh.make_sink();
+                            let mut searched = 0u64;
+                            loop {
+                                if sink.is_stopped() {
+                                    break;
+                                }
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= branches.len() {
+                                    break;
+                                }
+                                searched +=
+                                    self.solver.solve_from_prefix_into(&branches[i], &mut sink);
+                            }
+                            (sink.finish(), searched)
+                        })
+                        .reduce(|| (0u64, 0u64), |(wa, sa), (wb, sb)| (wa + wb, sa + sb))
+                };
+
+                (
+                    eager_written + branch_written,
+                    eager_searched + branch_searched,
                 )
-        })?;
-
-        let mut guard = writer
-            .lock()
-            .map_err(|_| std::io::Error::other("solution writer mutex poisoned"))?;
-        guard.flush()?;
-
-        Ok((
-            eager_written + branch_written,
-            eager_searched + branch_searched,
-        ))
+            })
+        })
     }
 
     /// Return the `n` most probable solutions, scored exactly as
@@ -307,6 +320,11 @@ impl ParallelSolver {
         n: usize,
         progress: &Progress,
     ) -> (Vec<(f64, String)>, CountSink, u64) {
+        let len = self.solver.length;
+        if self.solver.is_unconstrained() && (3..=2 * mitm::MAX_MITM_HALF + 2).contains(&len) {
+            return self.run_in_pool(|| mitm::solve_top_n_mitm(len, n, self.num_threads, progress));
+        }
+
         let (branches, eager_results, eager_searched) = self.collect_branches();
         // Two passes over the same branch set.
         progress.add_total(branches.len() as u64 * 2);
@@ -322,56 +340,97 @@ impl ParallelSolver {
                 base_counts.accept(sol.as_bytes());
             }
 
-            let (counts, branch_searched) = branches
-                .par_iter()
-                .map(|branch| {
-                    if progress.is_cancelled() {
-                        return (CountSink::new(), 0);
-                    }
-                    let mut sink = CountSink::new();
-                    let searched = self.solver.solve_from_prefix_into(branch, &mut sink);
-                    progress.inc_done();
-                    (sink, searched)
-                })
-                .reduce(
-                    || (CountSink::new(), 0u64),
-                    |mut a, b| {
-                        a.0.merge(&b.0);
-                        a.1 += b.1;
-                        a
-                    },
-                );
+            let next_p1 = AtomicUsize::new(0);
+            let workers_p1 = self.num_threads.min(branches.len()).max(1);
+            let (counts, branch_searched) = if branches.is_empty() {
+                (CountSink::new(), 0u64)
+            } else {
+                (0..workers_p1)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut sink = CountSink::new();
+                        let mut searched = 0u64;
+                        loop {
+                            if progress.is_cancelled() {
+                                break;
+                            }
+                            let i = next_p1.fetch_add(1, Ordering::Relaxed);
+                            if i >= branches.len() {
+                                break;
+                            }
+                            searched += self.solver.solve_from_prefix_into(&branches[i], &mut sink);
+                            progress.inc_done();
+                        }
+                        (sink, searched)
+                    })
+                    .reduce(
+                        || (CountSink::new(), 0u64),
+                        |mut a, b| {
+                            a.0.merge(&b.0);
+                            a.1 += b.1;
+                            a
+                        },
+                    )
+            };
             base_counts.merge(&counts);
             let searched = eager_searched + branch_searched;
 
             let probs = base_counts.probabilities();
             let top5 = base_counts.top5_mask();
 
-            // ---- Pass 2: score every solution, keep the top n. ----
+            // ---- Pass 2: branch-and-bound top-N scoring. ----
             progress.set_phase(PHASE_SCORING);
             let mut base_top = TopNSink::new(n, probs, top5);
             for sol in &eager_results {
                 base_top.accept(sol.as_bytes());
             }
 
-            let merged = branches
-                .par_iter()
-                .map(|branch| {
-                    if progress.is_cancelled() {
-                        return TopNSink::new(n, probs, top5);
-                    }
-                    let mut sink = TopNSink::new(n, probs, top5);
-                    self.solver.solve_from_prefix_into(branch, &mut sink);
-                    progress.inc_done();
-                    sink
-                })
-                .reduce(
-                    || TopNSink::new(n, probs, top5),
-                    |mut a, b| {
-                        a.merge(b);
-                        a
-                    },
-                );
+            let model = mitm::ScoreModel::new(&probs, top5);
+            let shared_threshold = mitm::SharedThreshold::new();
+            shared_threshold.raise(base_top.min_threshold());
+
+            let mut scored_branches = branches;
+            scored_branches.sort_unstable_by(|a, b| {
+                let ua = a.prefix_score_upper_bound(len, &model);
+                let ub = b.prefix_score_upper_bound(len, &model);
+                ub.total_cmp(&ua)
+            });
+
+            let next_p2 = AtomicUsize::new(0);
+            let workers_p2 = self.num_threads.min(scored_branches.len()).max(1);
+            let merged = if scored_branches.is_empty() {
+                TopNSink::new(n, probs, top5)
+            } else {
+                (0..workers_p2)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut sink = TopNSink::new(n, probs, top5);
+                        loop {
+                            if progress.is_cancelled() {
+                                break;
+                            }
+                            let i = next_p2.fetch_add(1, Ordering::Relaxed);
+                            if i >= scored_branches.len() {
+                                break;
+                            }
+                            self.solver.solve_from_prefix_top_n_pruned(
+                                &scored_branches[i],
+                                &mut sink,
+                                &model,
+                                &shared_threshold,
+                            );
+                            progress.inc_done();
+                        }
+                        sink
+                    })
+                    .reduce(
+                        || TopNSink::new(n, probs, top5),
+                        |mut a, b| {
+                            a.merge(b);
+                            a
+                        },
+                    )
+            };
             base_top.merge(merged);
 
             (base_top, base_counts, searched)

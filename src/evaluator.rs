@@ -97,22 +97,1461 @@ pub(crate) fn evaluate_expression_bytes(expr: &[u8]) -> Option<f64> {
     evaluate_arithmetic_bytes(current.as_ref())
 }
 
-/// Fast evaluator for solver-generated expressions. Solver expressions never
-/// contain whitespace, so the common arithmetic-only path can avoid the more
-/// general whitespace-aware parser while preserving public evaluator behavior.
+/// Precomputed factorials 0! ..= 12!
+pub(crate) const FACTORIAL_LUT: [u64; 13] = [
+    1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800, 479001600,
+];
+
+/// Precomputed permutations P(m, n) = m! / (m - n)! for 0 <= m, n <= 10.
+/// Entries with n > m are 0 (invalid; callers check `n <= m`).
+const fn build_perm_lut() -> [[u64; 11]; 11] {
+    let mut lut = [[0u64; 11]; 11];
+    let mut m = 0usize;
+    while m <= 10 {
+        let mut n = 0usize;
+        let mut val = 1u64;
+        while n <= m {
+            lut[m][n] = val;
+            if n < m {
+                val *= (m - n) as u64;
+            }
+            n += 1;
+        }
+        m += 1;
+    }
+    lut
+}
+
+pub(crate) const PERM_LUT: [[u64; 11]; 11] = build_perm_lut();
+
+/// Exact integer range safely representable in f64 without rounding (`2^52`).
+const SAFE_I64_LIMIT: u64 = 1u64 << 52;
+
+/// Resolve floor brackets in a solver-generated expression (no whitespace,
+/// floor contents are simple `digits/digits` or valid inner expressions) into a
+/// stack buffer, avoiding heap allocations on the hot path.
 #[inline]
-pub(crate) fn evaluate_expression_solver_bytes(expr: &[u8]) -> Option<f64> {
+fn resolve_floor_into_stack(expr: &[u8], out: &mut [u8; 64]) -> Option<usize> {
+    if expr.len() > 48 {
+        return None;
+    }
+    let mut cur = [0u8; 64];
+    let mut cur_len = expr.len();
+    cur[..cur_len].copy_from_slice(expr);
+
+    let mut iterations = 0;
+    const MAX_BRACKET_ITERATIONS: usize = 10;
+
+    while iterations < MAX_BRACKET_ITERATIONS {
+        let Some(start) = cur[..cur_len].iter().rposition(|&b| b == b'[') else {
+            out[..cur_len].copy_from_slice(&cur[..cur_len]);
+            return Some(cur_len);
+        };
+        let end_rel = cur[start + 1..cur_len].iter().position(|&b| b == b']')?;
+        let inner_start = start + 1;
+        let inner_end = inner_start + end_rel;
+        let inner = &cur[inner_start..inner_end];
+        if inner.is_empty() {
+            return None;
+        }
+
+        // Fast path for solver floor brackets: `digits/digits` (always non-negative).
+        let floored: i64 = if let Some(val) = eval_simple_floor_inner(inner) {
+            val
+        } else {
+            let v = evaluate_inner_expression_bytes(inner)?;
+            if !v.is_finite() {
+                return None;
+            }
+            v.floor() as i64
+        };
+
+        let mut num_buf = [0u8; 20];
+        let num_len = format_i64_stack(floored, &mut num_buf);
+        let tail_len = cur_len - (inner_end + 1);
+        let new_len = start + num_len + tail_len;
+        if new_len > 64 {
+            return None;
+        }
+        let mut next = [0u8; 64];
+        next[..start].copy_from_slice(&cur[..start]);
+        next[start..start + num_len].copy_from_slice(&num_buf[..num_len]);
+        next[start + num_len..new_len].copy_from_slice(&cur[inner_end + 1..cur_len]);
+        cur = next;
+        cur_len = new_len;
+        iterations += 1;
+    }
+
+    if cur[..cur_len].contains(&b'[') {
+        return None;
+    }
+    out[..cur_len].copy_from_slice(&cur[..cur_len]);
+    Some(cur_len)
+}
+
+#[inline]
+fn eval_simple_floor_inner(inner: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    let len = inner.len();
+    if i >= len || !inner[i].is_ascii_digit() {
+        return None;
+    }
+    let num_start = i;
+    let mut a: u64 = 0;
+    while i < len && inner[i].is_ascii_digit() {
+        a = a.checked_mul(10)?.checked_add((inner[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i - num_start > 1 && inner[num_start] == b'0' {
+        return None;
+    }
+    if i >= len || inner[i] != b'/' {
+        return None;
+    }
+    i += 1;
+    let den_start = i;
+    if i >= len || !inner[i].is_ascii_digit() {
+        return None;
+    }
+    let mut b: u64 = 0;
+    while i < len && inner[i].is_ascii_digit() {
+        b = b.checked_mul(10)?.checked_add((inner[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i != len || (i - den_start > 1 && inner[den_start] == b'0') || b == 0 {
+        return None;
+    }
+    Some((a / b) as i64)
+}
+
+#[inline]
+fn format_i64_stack(n: i64, out: &mut [u8; 20]) -> usize {
+    let mut val = n.unsigned_abs();
+    let mut tmp = [0u8; 20];
+    let mut idx = 20;
+    if val == 0 {
+        idx -= 1;
+        tmp[idx] = b'0';
+    } else {
+        while val > 0 {
+            idx -= 1;
+            tmp[idx] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+    }
+    let mut len = 0;
+    if n < 0 {
+        out[0] = b'-';
+        len = 1;
+    }
+    let digits = &tmp[idx..];
+    out[len..len + digits.len()].copy_from_slice(digits);
+    len + digits.len()
+}
+
+/// Fast power for small integer exponents, bit-for-bit identical to `f64::powf`
+/// when `base` is an integer in `[-30, 30]` and `exp` is an integer in `[0, 10]`
+/// (since `30^10 = 5.9e14 < 2^53`, every intermediate product is exact in f64).
+#[inline]
+fn fast_pow_f64(base: f64, exp: f64) -> Option<f64> {
+    if exp == 0.0 {
+        return Some(1.0);
+    }
+    if base == 1.0 {
+        return Some(1.0);
+    }
+    if base == 0.0 {
+        return if exp > 0.0 { Some(0.0) } else { None };
+    }
+    let abs_b = base.abs();
+    if exp >= 1024.0 && abs_b >= 2.0 {
+        return None;
+    }
+    if exp >= 720.0 && abs_b >= 3.0 {
+        return None;
+    }
+    if exp == exp.floor() && (0.0..=10.0).contains(&exp) && base == base.floor() && abs_b <= 30.0 {
+        let mut e = exp as u32;
+        let mut b = base;
+        let mut acc = 1.0f64;
+        while e > 0 {
+            if e & 1 != 0 {
+                acc *= b;
+            }
+            e >>= 1;
+            if e > 0 {
+                b *= b;
+            }
+        }
+        return Some(acc);
+    }
+    if base < 0.0 && exp != exp.floor() {
+        return None;
+    }
+    let result = base.powf(exp);
+    if result.is_nan() || result.is_infinite() {
+        return None;
+    }
+    Some(result)
+}
+
+#[inline]
+fn fast_rem_f64(left: f64, right: f64) -> f64 {
+    if left.abs() < right.abs() {
+        return left;
+    }
+    if left == left.trunc()
+        && right == right.trunc()
+        && left.abs() < (SAFE_I64_LIMIT as f64)
+        && right.abs() < (SAFE_I64_LIMIT as f64)
+    {
+        ((left as i64) % (right as i64)) as f64
+    } else {
+        left % right
+    }
+}
+
+/// Evaluate a solver-generated expression and return `Some(v as i64)` iff it is
+/// valid and evaluates to a finite integer. Uses a pure `i64` fast path when no
+/// `/` is present (eliminating float ops, `fmod`, and `powf`), falling back to
+/// `f64` on overflow or negative exponent so results are bit-for-bit identical.
+#[inline]
+pub(crate) fn evaluate_solver_int(expr: &[u8]) -> Option<i64> {
     if expr.is_empty() {
         return None;
     }
 
+    let mut has_floor = false;
+    let mut has_div = false;
     for &b in expr {
-        if matches!(b, b'[' | b']' | b'!' | b'A') {
-            return evaluate_expression_bytes(expr);
+        if b == b'[' || b == b']' {
+            has_floor = true;
+        } else if b == b'/' {
+            has_div = true;
         }
     }
 
-    evaluate_arithmetic_no_ws_bytes(expr)
+    if has_floor {
+        let mut stack_buf = [0u8; 64];
+        let resolved_len = match resolve_floor_into_stack(expr, &mut stack_buf) {
+            Some(len) => len,
+            None => {
+                let v = evaluate_expression_bytes(expr)?;
+                return if is_integer(v) { Some(v as i64) } else { None };
+            }
+        };
+        let resolved = &stack_buf[..resolved_len];
+        if !resolved.contains(&b'/') {
+            match eval_solver_no_floor_i64(resolved) {
+                I64Eval::Int(v) => return Some(v),
+                I64Eval::Invalid => return None,
+                I64Eval::FallbackF64 => {}
+            }
+        }
+        let v = eval_solver_no_floor_f64(resolved)?;
+        return if is_integer(v) { Some(v as i64) } else { None };
+    }
+
+    if !has_div {
+        match eval_solver_no_floor_i64(expr) {
+            I64Eval::Int(v) => return Some(v),
+            I64Eval::Invalid => return None,
+            I64Eval::FallbackF64 => {}
+        }
+    }
+
+    let v = eval_solver_no_floor_f64(expr)?;
+    if is_integer(v) {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
+/// Evaluate a solver-generated expression known to contain NO floor brackets
+/// (`[`/`]`) and with known `has_div` flag.
+#[inline]
+pub(crate) fn evaluate_solver_int_known(
+    expr: &[u8],
+    has_floor: bool,
+    has_div: bool,
+) -> Option<i64> {
+    if has_floor {
+        return evaluate_solver_int(expr);
+    }
+    if !has_div {
+        match eval_solver_no_floor_i64(expr) {
+            I64Eval::Int(v) => return Some(v),
+            I64Eval::Invalid => return None,
+            I64Eval::FallbackF64 => {}
+        }
+    }
+    let v = eval_solver_no_floor_f64(expr)?;
+    if is_integer(v) {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
+enum I64Eval {
+    Int(i64),
+    Invalid,
+    FallbackF64,
+}
+
+#[inline]
+fn i64_in_safe_range(v: i64) -> bool {
+    v.unsigned_abs() <= SAFE_I64_LIMIT
+}
+
+#[inline]
+fn eval_solver_no_floor_i64(expr: &[u8]) -> I64Eval {
+    if expr.is_empty() {
+        return I64Eval::Invalid;
+    }
+    let mut parser = SolverI64Parser {
+        bytes: expr,
+        pos: 0,
+    };
+    match parser.parse_expression() {
+        I64Eval::Int(v) => {
+            if parser.pos < parser.bytes.len() {
+                I64Eval::Invalid
+            } else {
+                I64Eval::Int(v)
+            }
+        }
+        other => other,
+    }
+}
+
+struct SolverI64Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SolverI64Parser<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_expression(&mut self) -> I64Eval {
+        let mut result = match self.parse_term() {
+            I64Eval::Int(v) => v,
+            other => return other,
+        };
+        loop {
+            match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    let rhs = match self.parse_term() {
+                        I64Eval::Int(v) => v,
+                        other => return other,
+                    };
+                    let Some(sum) = result.checked_add(rhs) else {
+                        return I64Eval::FallbackF64;
+                    };
+                    if !i64_in_safe_range(sum) {
+                        return I64Eval::FallbackF64;
+                    }
+                    result = sum;
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    let rhs = match self.parse_term() {
+                        I64Eval::Int(v) => v,
+                        other => return other,
+                    };
+                    let Some(diff) = result.checked_sub(rhs) else {
+                        return I64Eval::FallbackF64;
+                    };
+                    if !i64_in_safe_range(diff) {
+                        return I64Eval::FallbackF64;
+                    }
+                    result = diff;
+                }
+                _ => break,
+            }
+        }
+        I64Eval::Int(result)
+    }
+
+    fn parse_term(&mut self) -> I64Eval {
+        let mut result = match self.parse_power() {
+            I64Eval::Int(v) => v,
+            other => return other,
+        };
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'*') {
+                        return I64Eval::Invalid;
+                    }
+                    let rhs = match self.parse_power() {
+                        I64Eval::Int(v) => v,
+                        other => return other,
+                    };
+                    let Some(prod) = result.checked_mul(rhs) else {
+                        return I64Eval::FallbackF64;
+                    };
+                    if !i64_in_safe_range(prod) {
+                        return I64Eval::FallbackF64;
+                    }
+                    result = prod;
+                }
+                Some(b'%') => {
+                    self.pos += 1;
+                    let rhs = match self.parse_power() {
+                        I64Eval::Int(v) => v,
+                        other => return other,
+                    };
+                    if rhs == 0 {
+                        return I64Eval::Invalid;
+                    }
+                    result %= rhs;
+                }
+                _ => break,
+            }
+        }
+        I64Eval::Int(result)
+    }
+
+    fn parse_power(&mut self) -> I64Eval {
+        let base = match self.parse_unary() {
+            I64Eval::Int(v) => v,
+            other => return other,
+        };
+        if self.peek() == Some(b'^') {
+            self.pos += 1;
+            let exp = match self.parse_power() {
+                I64Eval::Int(v) => v,
+                other => return other,
+            };
+            if exp < 0 {
+                return I64Eval::FallbackF64;
+            }
+            if exp == 0 {
+                return I64Eval::Int(1);
+            }
+            if base == 0 {
+                return I64Eval::Int(0);
+            }
+            if base == 1 {
+                return I64Eval::Int(1);
+            }
+            if base == -1 {
+                return I64Eval::Int(if (exp & 1) == 0 { 1 } else { -1 });
+            }
+            if exp > 52 {
+                return I64Eval::FallbackF64;
+            }
+            let mut e = exp as u32;
+            let mut b = base;
+            let mut acc: i64 = 1;
+            while e > 0 {
+                if e & 1 != 0 {
+                    let Some(next) = acc.checked_mul(b) else {
+                        return I64Eval::FallbackF64;
+                    };
+                    if !i64_in_safe_range(next) {
+                        return I64Eval::FallbackF64;
+                    }
+                    acc = next;
+                }
+                e >>= 1;
+                if e > 0 {
+                    let Some(next_b) = b.checked_mul(b) else {
+                        return I64Eval::FallbackF64;
+                    };
+                    if !i64_in_safe_range(next_b) {
+                        return I64Eval::FallbackF64;
+                    }
+                    b = next_b;
+                }
+            }
+            I64Eval::Int(acc)
+        } else {
+            I64Eval::Int(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> I64Eval {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+            match self.parse_unary() {
+                I64Eval::Int(v) => I64Eval::Int(-v),
+                other => other,
+            }
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    #[inline]
+    fn parse_digits_and_fact(
+        &mut self,
+        allow_leading_zero_if_rewritten: bool,
+    ) -> Option<(u64, bool)> {
+        let start = self.pos;
+        let first = *self.bytes.get(start)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val = (first - b'0') as u64;
+        self.pos += 1;
+        while let Some(&c) = self.bytes.get(self.pos) {
+            if c.is_ascii_digit() {
+                val = val.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let had_leading_zero = self.pos - start > 1 && first == b'0';
+        let mut rewritten = false;
+        while self.bytes.get(self.pos) == Some(&b'!') {
+            if val > MAX_FACTORIAL {
+                return None;
+            }
+            val = FACTORIAL_LUT[val as usize];
+            self.pos += 1;
+            rewritten = true;
+        }
+        if had_leading_zero && !rewritten && !allow_leading_zero_if_rewritten {
+            return None;
+        }
+        Some((val, had_leading_zero && !rewritten))
+    }
+
+    fn parse_primary(&mut self) -> I64Eval {
+        match self.peek() {
+            Some(b'(') => {
+                self.pos += 1;
+                let res = match self.parse_expression() {
+                    I64Eval::Int(v) => v,
+                    other => return other,
+                };
+                if self.peek() != Some(b')') {
+                    return I64Eval::Invalid;
+                }
+                self.pos += 1;
+                I64Eval::Int(res)
+            }
+            Some(c) if c.is_ascii_digit() => {
+                let Some((mut val, mut pending_leading_zero)) = self.parse_digits_and_fact(true)
+                else {
+                    return I64Eval::Invalid;
+                };
+                while self.peek() == Some(b'A') {
+                    self.pos += 1;
+                    let Some((r, _)) = self.parse_digits_and_fact(true) else {
+                        return I64Eval::Invalid;
+                    };
+                    if val > MAX_PERMUTATION || r > MAX_PERMUTATION || r > val {
+                        return I64Eval::Invalid;
+                    }
+                    val = PERM_LUT[val as usize][r as usize];
+                    pending_leading_zero = false;
+                }
+                if pending_leading_zero {
+                    return I64Eval::Invalid;
+                }
+                if val > SAFE_I64_LIMIT {
+                    return I64Eval::FallbackF64;
+                }
+                I64Eval::Int(val as i64)
+            }
+            _ => I64Eval::Invalid,
+        }
+    }
+}
+
+/// Zero-allocation f64 evaluator for solver expressions with no `[`/`]`
+/// (handles `!` and `A` directly in-place).
+#[inline]
+fn eval_solver_no_floor_f64(expr: &[u8]) -> Option<f64> {
+    if expr.is_empty() {
+        return None;
+    }
+    let mut parser = NoWsParser::new(expr);
+    let result = parser.parse_expression()?;
+    if parser.pos < parser.bytes.len() || result.is_nan() || result.is_infinite() {
+        return None;
+    }
+    Some(result)
+}
+
+/// Pre-parsed partial state of a balanced, floor-free prefix expression,
+/// enabling O(1) evaluation of `<prefix><op><digit>` completions across all 70
+/// `(op, digit)` combinations without re-parsing `<prefix>`.
+#[derive(Clone, Copy)]
+pub(crate) struct PartialEval {
+    /// Whether all intermediates fit cleanly in `i64` (no `/`, no overflow).
+    pub is_i64: bool,
+    // i64 fields (valid when `is_i64` is true)
+    pub sum_before_term_i: i64,
+    pub term_sign_i: i64,
+    pub term_val_i: i64,
+    pub total_i: i64,
+    pub term_before_factor_i: i64,
+    pub last_factor_op: u8, // 0 = first factor in term, b'*', b'/', b'%'
+    pub last_factor_val_i: i64,
+    // f64 fields (always valid)
+    pub sum_before_term_f: f64,
+    pub term_sign_f: f64,
+    pub term_val_f: f64,
+    pub total_f: f64,
+    pub term_before_factor_f: f64,
+    pub last_factor_val_f: f64,
+    /// True if the last factor was NOT already a `^` chain or unary `-`,
+    /// so appending `^ d` combines directly with `last_factor_val`.
+    pub can_pow_factor: bool,
+    /// True if the last factor was a plain numeric/factorial/permutation token
+    /// (not `(...)` and not a `^` chain), so appending `A d` combines directly.
+    pub can_perm_factor: bool,
+    /// True when the last factor was a single `a ^ b` (`is_i64` with non-negative
+    /// integer `a` and `b` where `b` was not itself a `^` chain), enabling O(1)
+    /// evaluation of `a ^ (b ^ d)` without re-parsing the prefix string!
+    pub has_single_pow: bool,
+    pub pow_base_i: i64,
+    pub pow_exp_i: i64,
+}
+
+impl PartialEval {
+    #[inline]
+    pub fn apply_add(&self, d: i64) -> Option<i64> {
+        if self.is_i64 {
+            let v = self.total_i.checked_add(d)?;
+            if i64_in_safe_range(v) {
+                return Some(v);
+            }
+        }
+        let v = self.total_f + d as f64;
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn apply_sub(&self, d: i64) -> Option<i64> {
+        if self.is_i64 {
+            let v = self.total_i.checked_sub(d)?;
+            if i64_in_safe_range(v) {
+                return Some(v);
+            }
+        }
+        let v = self.total_f - d as f64;
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn apply_mul(&self, d: i64) -> Option<i64> {
+        if self.is_i64 {
+            if let Some(t) = self.term_val_i.checked_mul(d) {
+                if i64_in_safe_range(t) {
+                    if let Some(v) = self.sum_before_term_i.checked_add(self.term_sign_i * t) {
+                        if i64_in_safe_range(v) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        let v = self.sum_before_term_f + self.term_sign_f * (self.term_val_f * d as f64);
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn apply_div(&self, d: i64) -> Option<i64> {
+        if d == 0 {
+            return None;
+        }
+        if self.is_i64 {
+            if self.term_val_i % d == 0 {
+                let t = self.term_val_i / d;
+                if let Some(v) = self.sum_before_term_i.checked_add(self.term_sign_i * t) {
+                    if i64_in_safe_range(v) {
+                        return Some(v);
+                    }
+                }
+            } else if self.sum_before_term_i == 0
+                || (self.sum_before_term_i.unsigned_abs() < (1u64 << 32)
+                    && d.unsigned_abs() <= 362_880)
+                || (self.sum_before_term_i.unsigned_abs() < (1u64 << 45) && d.unsigned_abs() <= 30)
+            {
+                // Half-ULP of `sum_before_term_i` is strictly smaller than `1/|d|`,
+                // so `sum + sign * (term / d)` cannot round to an integer in f64.
+                return None;
+            }
+        }
+        let v = self.sum_before_term_f + self.term_sign_f * (self.term_val_f / d as f64);
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn apply_rem(&self, d: i64) -> Option<i64> {
+        if d == 0 {
+            return None;
+        }
+        if self.is_i64 {
+            let t = self.term_val_i % d;
+            if let Some(v) = self.sum_before_term_i.checked_add(self.term_sign_i * t) {
+                if i64_in_safe_range(v) {
+                    return Some(v);
+                }
+            }
+        }
+        let t = fast_rem_f64(self.term_val_f, d as f64);
+        let v = self.sum_before_term_f + self.term_sign_f * t;
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn combine_new_factor_i64(&self, new_factor: i64) -> Option<i64> {
+        let new_term = match self.last_factor_op {
+            0 => new_factor,
+            b'*' => {
+                let p = self.term_before_factor_i.checked_mul(new_factor)?;
+                if !i64_in_safe_range(p) {
+                    return None;
+                }
+                p
+            }
+            b'/' => {
+                if new_factor == 0 {
+                    return None;
+                }
+                if self.term_before_factor_i % new_factor != 0 {
+                    return None;
+                }
+                self.term_before_factor_i / new_factor
+            }
+            b'%' => {
+                if new_factor == 0 {
+                    return None;
+                }
+                self.term_before_factor_i % new_factor
+            }
+            _ => return None,
+        };
+        let v = self
+            .sum_before_term_i
+            .checked_add(self.term_sign_i * new_term)?;
+        if i64_in_safe_range(v) {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn combine_new_factor_f64(&self, new_factor: f64) -> Option<i64> {
+        let new_term = match self.last_factor_op {
+            0 => new_factor,
+            b'*' => self.term_before_factor_f * new_factor,
+            b'/' => {
+                if new_factor == 0.0 {
+                    return None;
+                }
+                self.term_before_factor_f / new_factor
+            }
+            b'%' => {
+                if new_factor == 0.0 {
+                    return None;
+                }
+                fast_rem_f64(self.term_before_factor_f, new_factor)
+            }
+            _ => return None,
+        };
+        let v = self.sum_before_term_f + self.term_sign_f * new_term;
+        if is_integer(v) {
+            Some(v as i64)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate `<prefix> ^ d` for non-negative integer exponent `d`.
+    /// Caller must check `self.can_pow_factor` first.
+    #[inline]
+    pub fn apply_pow_digit(&self, d: u32) -> Option<i64> {
+        debug_assert!(self.can_pow_factor);
+        if self.is_i64 {
+            let b0 = self.last_factor_val_i;
+            if d == 0 {
+                if let Some(v) = self.combine_new_factor_i64(1) {
+                    return Some(v);
+                }
+            } else if b0 == 0 {
+                if let Some(v) = self.combine_new_factor_i64(0) {
+                    return Some(v);
+                }
+            } else if b0 == 1 {
+                if let Some(v) = self.combine_new_factor_i64(1) {
+                    return Some(v);
+                }
+            } else if b0 == -1 {
+                if let Some(v) = self.combine_new_factor_i64(if (d & 1) == 0 { 1 } else { -1 }) {
+                    return Some(v);
+                }
+            } else if d >= 1024 || (d >= 720 && b0.unsigned_abs() >= 3) {
+                // Always overflows f64 to ±inf (`2^1024 = inf`, `3^720 > 2^1141 = inf`).
+                return None;
+            } else if d <= 52 {
+                let mut acc: i64 = 1;
+                let mut b = b0;
+                let mut e = d;
+                let mut ok = true;
+                while e > 0 {
+                    if e & 1 != 0 {
+                        if let Some(next) = acc.checked_mul(b) {
+                            if i64_in_safe_range(next) {
+                                acc = next;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    e >>= 1;
+                    if e > 0 {
+                        if let Some(next_b) = b.checked_mul(b) {
+                            if i64_in_safe_range(next_b) {
+                                b = next_b;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(v) = self.combine_new_factor_i64(acc) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        let nf = fast_pow_f64(self.last_factor_val_f, d as f64)?;
+        self.combine_new_factor_f64(nf)
+    }
+
+    /// Evaluate `<prefix> ^ d` when the last factor is a single `a ^ b`
+    /// (`self.has_single_pow`), computing `a ^ (b ^ d)` without re-parsing.
+    #[inline]
+    pub fn apply_chained_pow_digit(&self, d: u32) -> Option<i64> {
+        debug_assert!(self.has_single_pow && self.is_i64);
+        let a = self.pow_base_i;
+        let b = self.pow_exp_i;
+        // Compute `e = b ^ d`.
+        let e_opt: Option<u32> = if d == 0 {
+            Some(1)
+        } else if d == 1 {
+            if b >= 0 && b <= u32::MAX as i64 {
+                Some(b as u32)
+            } else {
+                None
+            }
+        } else if b == 0 {
+            Some(0)
+        } else if b == 1 {
+            Some(1)
+        } else if b > 1 {
+            let mut acc: u64 = 1;
+            let mut base = b as u64;
+            let mut rem = d;
+            let mut ok = true;
+            while rem > 0 {
+                if rem & 1 != 0 {
+                    acc = acc.saturating_mul(base);
+                    if acc >= 1024 {
+                        ok = false;
+                        break;
+                    }
+                }
+                rem >>= 1;
+                if rem > 0 {
+                    base = base.saturating_mul(base);
+                    if base >= 1024 {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                Some(acc as u32)
+            } else {
+                // `b ^ d >= 1024`: first verify `b ^ d` itself is finite in f64
+                // (e.g. `1 ^ 2 ^ 7!` fails because `2 ^ 5040 = inf`!).
+                let ef = fast_pow_f64(b as f64, d as f64)?;
+                if a == 0 {
+                    return self.combine_new_factor_i64(0);
+                } else if a == 1 {
+                    return self.combine_new_factor_i64(1);
+                } else if a == -1 {
+                    let nf = if ef == ef.floor() && ((b & 1) == 0) {
+                        1
+                    } else {
+                        -1
+                    };
+                    return self.combine_new_factor_i64(nf);
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            // Negative `b`: fall through to general f64.
+            let ef = fast_pow_f64(b as f64, d as f64)?;
+            let nf = fast_pow_f64(a as f64, ef)?;
+            return self.combine_new_factor_f64(nf);
+        };
+
+        let Some(e) = e_opt else {
+            let ef = fast_pow_f64(b as f64, d as f64)?;
+            let nf = fast_pow_f64(a as f64, ef)?;
+            return self.combine_new_factor_f64(nf);
+        };
+
+        // Now evaluate `a ^ e` (`e < 1024`)!
+        if e == 0 {
+            return self.combine_new_factor_i64(1);
+        }
+        if a == 0 {
+            return self.combine_new_factor_i64(0);
+        }
+        if a == 1 {
+            return self.combine_new_factor_i64(1);
+        }
+        if a == -1 {
+            return self.combine_new_factor_i64(if (e & 1) == 0 { 1 } else { -1 });
+        }
+        if e >= 720 && a.unsigned_abs() >= 3 {
+            return None;
+        }
+        if e <= 52 {
+            let mut acc: i64 = 1;
+            let mut base = a;
+            let mut rem = e;
+            let mut ok = true;
+            while rem > 0 {
+                if rem & 1 != 0 {
+                    if let Some(next) = acc.checked_mul(base) {
+                        if i64_in_safe_range(next) {
+                            acc = next;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                rem >>= 1;
+                if rem > 0 {
+                    if let Some(next_b) = base.checked_mul(base) {
+                        if i64_in_safe_range(next_b) {
+                            base = next_b;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(v) = self.combine_new_factor_i64(acc) {
+                    return Some(v);
+                }
+            }
+        }
+        let nf = fast_pow_f64(a as f64, e as f64)?;
+        self.combine_new_factor_f64(nf)
+    }
+
+    /// Evaluate `<prefix> A d` for digit `d` (`0..=9`). Caller must check
+    /// `self.can_perm_factor` first.
+    #[inline(always)]
+    pub fn apply_perm_digit(&self, d: usize) -> Option<i64> {
+        debug_assert!(self.can_perm_factor);
+        let m = self.last_factor_val_i;
+        if m < 0 || m > MAX_PERMUTATION as i64 || d > m as usize {
+            return None;
+        }
+        let nf = PERM_LUT[m as usize][d] as i64;
+        if self.is_i64 {
+            if let Some(v) = self.combine_new_factor_i64(nf) {
+                return Some(v);
+            }
+        }
+        self.combine_new_factor_f64(nf as f64)
+    }
+}
+
+/// Parse a balanced, floor-free solver prefix into a [`PartialEval`] for fast
+/// leaf completion. Returns `None` if the prefix itself is syntactically/domain
+/// invalid (e.g. contains `1/0`, `13!`, `2A5`).
+pub(crate) fn eval_solver_partial(expr: &[u8]) -> Option<PartialEval> {
+    if expr.is_empty() {
+        return None;
+    }
+    let mut has_div = false;
+    for &b in expr {
+        if b == b'/' {
+            has_div = true;
+            break;
+        }
+    }
+    if !has_div {
+        if let Some(pe) = eval_solver_partial_i64(expr) {
+            return Some(pe);
+        }
+    }
+    eval_solver_partial_f64(expr)
+}
+
+fn eval_solver_partial_i64(expr: &[u8]) -> Option<PartialEval> {
+    let mut p = SolverI64Parser {
+        bytes: expr,
+        pos: 0,
+    };
+    let mut sum_before_term: i64 = 0;
+    let mut term_sign: i64 = 1;
+    let (
+        mut term_val,
+        mut term_before_factor,
+        mut last_factor_op,
+        mut last_factor_val,
+        mut can_pow,
+        mut can_perm,
+        mut single_pow,
+    ) = parse_term_partial_i64(&mut p)?;
+    let mut total = term_val;
+
+    loop {
+        match p.peek() {
+            Some(b'+') => {
+                p.pos += 1;
+                sum_before_term = total;
+                term_sign = 1;
+                let t = parse_term_partial_i64(&mut p)?;
+                term_val = t.0;
+                term_before_factor = t.1;
+                last_factor_op = t.2;
+                last_factor_val = t.3;
+                can_pow = t.4;
+                can_perm = t.5;
+                single_pow = t.6;
+                total = total.checked_add(term_val)?;
+                if !i64_in_safe_range(total) {
+                    return None;
+                }
+            }
+            Some(b'-') => {
+                p.pos += 1;
+                sum_before_term = total;
+                term_sign = -1;
+                let t = parse_term_partial_i64(&mut p)?;
+                term_val = t.0;
+                term_before_factor = t.1;
+                last_factor_op = t.2;
+                last_factor_val = t.3;
+                can_pow = t.4;
+                can_perm = t.5;
+                single_pow = t.6;
+                total = total.checked_sub(term_val)?;
+                if !i64_in_safe_range(total) {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if p.pos < p.bytes.len() {
+        return None;
+    }
+
+    let (has_single_pow, pow_base_i, pow_exp_i) = match single_pow {
+        Some((a, b)) => (true, a, b),
+        None => (false, 0, 0),
+    };
+
+    Some(PartialEval {
+        is_i64: true,
+        sum_before_term_i: sum_before_term,
+        term_sign_i: term_sign,
+        term_val_i: term_val,
+        total_i: total,
+        term_before_factor_i: term_before_factor,
+        last_factor_op,
+        last_factor_val_i: last_factor_val,
+        sum_before_term_f: sum_before_term as f64,
+        term_sign_f: term_sign as f64,
+        term_val_f: term_val as f64,
+        total_f: total as f64,
+        term_before_factor_f: term_before_factor as f64,
+        last_factor_val_f: last_factor_val as f64,
+        can_pow_factor: can_pow,
+        can_perm_factor: can_perm,
+        has_single_pow,
+        pow_base_i,
+        pow_exp_i,
+    })
+}
+
+type PowerPartialI64 = (i64, bool, bool, Option<(i64, i64)>);
+type TermPartialI64 = (i64, i64, u8, i64, bool, bool, Option<(i64, i64)>);
+
+#[inline]
+fn parse_power_partial_i64(p: &mut SolverI64Parser<'_>) -> Option<PowerPartialI64> {
+    let start_ch = p.peek()?;
+    let starts_with_digit = start_ch.is_ascii_digit();
+    let val = match p.parse_unary() {
+        I64Eval::Int(v) => v,
+        _ => return None,
+    };
+    if p.peek() == Some(b'^') {
+        p.pos += 1;
+        // Check whether the exponent itself is a plain unary (single `a ^ b`)
+        // vs a nested `^` chain (`a ^ b ^ c`).
+        let exp_start_ch = p.peek()?;
+        let exp_val = match p.parse_unary() {
+            I64Eval::Int(v) => v,
+            _ => return None,
+        };
+        let (exp, is_single) = if p.peek() == Some(b'^') {
+            p.pos += 1;
+            let rhs_exp = match p.parse_power() {
+                I64Eval::Int(v) => v,
+                _ => return None,
+            };
+            if !(0..=52).contains(&rhs_exp) {
+                return None;
+            }
+            let mut e = rhs_exp as u32;
+            let mut b = exp_val;
+            let mut acc: i64 = 1;
+            while e > 0 {
+                if e & 1 != 0 {
+                    acc = acc.checked_mul(b)?;
+                    if !i64_in_safe_range(acc) {
+                        return None;
+                    }
+                }
+                e >>= 1;
+                if e > 0 {
+                    b = b.checked_mul(b)?;
+                    if !i64_in_safe_range(b) {
+                        return None;
+                    }
+                }
+            }
+            (acc, false)
+        } else {
+            (exp_val, exp_start_ch != b'-')
+        };
+        if !(0..=52).contains(&exp) {
+            return None;
+        }
+        let mut e = exp as u32;
+        let mut b = val;
+        let mut acc: i64 = 1;
+        while e > 0 {
+            if e & 1 != 0 {
+                acc = acc.checked_mul(b)?;
+                if !i64_in_safe_range(acc) {
+                    return None;
+                }
+            }
+            e >>= 1;
+            if e > 0 {
+                b = b.checked_mul(b)?;
+                if !i64_in_safe_range(b) {
+                    return None;
+                }
+            }
+        }
+        let single_pow = if is_single { Some((val, exp)) } else { None };
+        Some((acc, false, false, single_pow))
+    } else {
+        Some((val, start_ch != b'-', starts_with_digit, None))
+    }
+}
+
+#[inline]
+fn parse_term_partial_i64(p: &mut SolverI64Parser<'_>) -> Option<TermPartialI64> {
+    let (mut result, mut can_pow, mut can_perm, mut single_pow) = parse_power_partial_i64(p)?;
+    let mut term_before_factor: i64 = 0;
+    let mut last_op: u8 = 0;
+    let mut last_factor = result;
+
+    loop {
+        match p.peek() {
+            Some(b'*') => {
+                p.pos += 1;
+                if p.peek() == Some(b'*') {
+                    return None;
+                }
+                term_before_factor = result;
+                last_op = b'*';
+                let (rhs, cp, cperm, sp) = parse_power_partial_i64(p)?;
+                last_factor = rhs;
+                can_pow = cp;
+                can_perm = cperm;
+                single_pow = sp;
+                result = result.checked_mul(rhs)?;
+                if !i64_in_safe_range(result) {
+                    return None;
+                }
+            }
+            Some(b'%') => {
+                p.pos += 1;
+                term_before_factor = result;
+                last_op = b'%';
+                let (rhs, cp, cperm, sp) = parse_power_partial_i64(p)?;
+                if rhs == 0 {
+                    return None;
+                }
+                last_factor = rhs;
+                can_pow = cp;
+                can_perm = cperm;
+                single_pow = sp;
+                result %= rhs;
+            }
+            _ => break,
+        }
+    }
+    Some((
+        result,
+        term_before_factor,
+        last_op,
+        last_factor,
+        can_pow,
+        can_perm,
+        single_pow,
+    ))
+}
+
+fn eval_solver_partial_f64(expr: &[u8]) -> Option<PartialEval> {
+    let mut p = NoWsParser::new(expr);
+    let mut sum_before_term = 0.0f64;
+    let mut term_sign = 1.0f64;
+    let (
+        mut term_val,
+        mut term_before_factor,
+        mut last_factor_op,
+        mut last_factor_val,
+        mut can_pow,
+        mut can_perm,
+    ) = parse_term_partial_f64(&mut p)?;
+    let mut total = term_val;
+
+    loop {
+        match p.peek() {
+            Some(b'+') => {
+                p.advance();
+                sum_before_term = total;
+                term_sign = 1.0;
+                let t = parse_term_partial_f64(&mut p)?;
+                term_val = t.0;
+                term_before_factor = t.1;
+                last_factor_op = t.2;
+                last_factor_val = t.3;
+                can_pow = t.4;
+                can_perm = t.5;
+                total += term_val;
+            }
+            Some(b'-') => {
+                p.advance();
+                sum_before_term = total;
+                term_sign = -1.0;
+                let t = parse_term_partial_f64(&mut p)?;
+                term_val = t.0;
+                term_before_factor = t.1;
+                last_factor_op = t.2;
+                last_factor_val = t.3;
+                can_pow = t.4;
+                can_perm = t.5;
+                total -= term_val;
+            }
+            _ => break,
+        }
+    }
+
+    if p.pos < p.bytes.len() || total.is_nan() || total.is_infinite() {
+        return None;
+    }
+
+    let is_safe_int = |x: f64| is_integer(x) && x.abs() <= (SAFE_I64_LIMIT as f64);
+    let can_promote_i64 = is_safe_int(sum_before_term)
+        && is_safe_int(term_val)
+        && is_safe_int(total)
+        && is_safe_int(term_before_factor)
+        && is_safe_int(last_factor_val);
+
+    if can_promote_i64 {
+        let last_factor_val_i = last_factor_val as i64;
+        return Some(PartialEval {
+            is_i64: true,
+            sum_before_term_i: sum_before_term as i64,
+            term_sign_i: term_sign as i64,
+            term_val_i: term_val as i64,
+            total_i: total as i64,
+            term_before_factor_i: term_before_factor as i64,
+            last_factor_op,
+            last_factor_val_i,
+            sum_before_term_f: sum_before_term,
+            term_sign_f: term_sign,
+            term_val_f: term_val,
+            total_f: total,
+            term_before_factor_f: term_before_factor,
+            last_factor_val_f: last_factor_val,
+            can_pow_factor: can_pow,
+            can_perm_factor: can_perm && (0..=MAX_PERMUTATION as i64).contains(&last_factor_val_i),
+            has_single_pow: false,
+            pow_base_i: 0,
+            pow_exp_i: 0,
+        });
+    }
+
+    let last_factor_val_i = if can_perm
+        && is_integer(last_factor_val)
+        && last_factor_val >= 0.0
+        && last_factor_val <= MAX_PERMUTATION as f64
+    {
+        last_factor_val as i64
+    } else {
+        -1
+    };
+
+    Some(PartialEval {
+        is_i64: false,
+        sum_before_term_i: 0,
+        term_sign_i: 0,
+        term_val_i: 0,
+        total_i: 0,
+        term_before_factor_i: 0,
+        last_factor_op,
+        last_factor_val_i,
+        sum_before_term_f: sum_before_term,
+        term_sign_f: term_sign,
+        term_val_f: term_val,
+        total_f: total,
+        term_before_factor_f: term_before_factor,
+        last_factor_val_f: last_factor_val,
+        can_pow_factor: can_pow,
+        can_perm_factor: can_perm && last_factor_val_i >= 0,
+        has_single_pow: false,
+        pow_base_i: 0,
+        pow_exp_i: 0,
+    })
+}
+
+#[inline]
+fn parse_power_partial_f64(p: &mut NoWsParser<'_>) -> Option<(f64, bool, bool)> {
+    let start_ch = p.peek()?;
+    let starts_with_digit = start_ch.is_ascii_digit();
+    let base = p.parse_unary()?;
+    if p.peek() == Some(b'^') {
+        p.advance();
+        let exp = p.parse_power()?;
+        let val = fast_pow_f64(base, exp)?;
+        Some((val, false, false))
+    } else {
+        Some((base, start_ch != b'-', starts_with_digit))
+    }
+}
+
+#[inline]
+fn parse_term_partial_f64(p: &mut NoWsParser<'_>) -> Option<(f64, f64, u8, f64, bool, bool)> {
+    let (mut result, mut can_pow, mut can_perm) = parse_power_partial_f64(p)?;
+    let mut term_before_factor = 0.0f64;
+    let mut last_op: u8 = 0;
+    let mut last_factor = result;
+
+    loop {
+        match p.peek() {
+            Some(b'*') => {
+                p.advance();
+                if p.peek() == Some(b'*') {
+                    return None;
+                }
+                term_before_factor = result;
+                last_op = b'*';
+                let (rhs, cp, cperm) = parse_power_partial_f64(p)?;
+                last_factor = rhs;
+                can_pow = cp;
+                can_perm = cperm;
+                result *= rhs;
+            }
+            Some(b'/') => {
+                p.advance();
+                term_before_factor = result;
+                last_op = b'/';
+                let (rhs, cp, cperm) = parse_power_partial_f64(p)?;
+                if rhs == 0.0 {
+                    return None;
+                }
+                last_factor = rhs;
+                can_pow = cp;
+                can_perm = cperm;
+                result /= rhs;
+            }
+            Some(b'%') => {
+                p.advance();
+                term_before_factor = result;
+                last_op = b'%';
+                let (rhs, cp, cperm) = parse_power_partial_f64(p)?;
+                if rhs == 0.0 {
+                    return None;
+                }
+                last_factor = rhs;
+                can_pow = cp;
+                can_perm = cperm;
+                result = fast_rem_f64(result, rhs);
+            }
+            _ => break,
+        }
+    }
+    Some((
+        result,
+        term_before_factor,
+        last_op,
+        last_factor,
+        can_pow,
+        can_perm,
+    ))
 }
 
 fn resolve_floor_brackets_bytes(expr: &[u8]) -> Option<Vec<u8>> {
@@ -230,14 +1669,7 @@ fn handle_factorials_bytes(expr: &[u8]) -> Option<Vec<u8>> {
 /// Compute factorial
 #[inline]
 fn compute_factorial(n: u64) -> u64 {
-    if n == 0 {
-        return 1;
-    }
-    let mut result: u64 = 1;
-    for i in 2..=n {
-        result *= i;
-    }
-    result
+    FACTORIAL_LUT[n as usize]
 }
 
 /// Handle permutation expressions (nAr = n!/(n-r)!)
@@ -294,11 +1726,7 @@ fn handle_permutations_bytes(expr: &[u8]) -> Option<Vec<u8>> {
 /// Compute permutation P(m,n) = m!/(m-n)!
 #[inline]
 fn compute_permutation(m: u64, n: u64) -> u64 {
-    let mut result: u64 = 1;
-    for i in 0..n {
-        result *= m - i;
-    }
-    result
+    PERM_LUT[m as usize][n as usize]
 }
 
 #[inline]
@@ -521,20 +1949,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[inline]
-fn evaluate_arithmetic_no_ws_bytes(expr: &[u8]) -> Option<f64> {
-    if expr.is_empty() {
-        return None;
-    }
-
-    let mut parser = NoWsParser::new(expr);
-    let result = parser.parse_expression()?;
-    if parser.pos < parser.bytes.len() || result.is_nan() || result.is_infinite() {
-        return None;
-    }
-    Some(result)
-}
-
 struct NoWsParser<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -602,7 +2016,7 @@ impl<'a> NoWsParser<'a> {
                     if right == 0.0 {
                         return None;
                     }
-                    result %= right;
+                    result = fast_rem_f64(result, right);
                 }
                 _ => break,
             }
@@ -615,14 +2029,7 @@ impl<'a> NoWsParser<'a> {
         if self.peek() == Some(b'^') {
             self.advance();
             let exp = self.parse_power()?;
-            if base < 0.0 && exp != exp.floor() {
-                return None;
-            }
-            let result = base.powf(exp);
-            if result.is_nan() || result.is_infinite() {
-                return None;
-            }
-            Some(result)
+            fast_pow_f64(base, exp)
         } else {
             Some(base)
         }
@@ -637,6 +2044,47 @@ impl<'a> NoWsParser<'a> {
         }
     }
 
+    #[inline]
+    fn parse_digits_and_fact_f64(&mut self) -> Option<(f64, u64, bool, bool)> {
+        let start = self.pos;
+        let first = *self.bytes.get(start)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut uval: Option<u64> = Some((first - b'0') as u64);
+        let mut fval = (first - b'0') as f64;
+        self.pos += 1;
+        while let Some(&c) = self.bytes.get(self.pos) {
+            if c.is_ascii_digit() {
+                let d = (c - b'0') as u64;
+                uval = uval.and_then(|v| v.checked_mul(10)?.checked_add(d));
+                fval = fval * 10.0 + d as f64;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let had_leading_zero = self.pos - start > 1 && first == b'0';
+        let mut rewritten = false;
+        while self.bytes.get(self.pos) == Some(&b'!') {
+            let v = uval?;
+            if v > MAX_FACTORIAL {
+                return None;
+            }
+            let f = FACTORIAL_LUT[v as usize];
+            uval = Some(f);
+            fval = f as f64;
+            self.pos += 1;
+            rewritten = true;
+        }
+        Some((
+            fval,
+            uval.unwrap_or(u64::MAX),
+            had_leading_zero && !rewritten,
+            uval.is_some(),
+        ))
+    }
+
     fn parse_primary(&mut self) -> Option<f64> {
         match self.peek() {
             Some(b'(') => {
@@ -649,20 +2097,28 @@ impl<'a> NoWsParser<'a> {
                 Some(result)
             }
             Some(c) if c.is_ascii_digit() => {
-                let start = self.pos;
-                let mut value = 0.0f64;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_digit() {
-                        value = value * 10.0 + (c - b'0') as f64;
-                        self.advance();
-                    } else {
-                        break;
+                let (mut fval, mut uval, mut pending_lz, mut has_uval) =
+                    self.parse_digits_and_fact_f64()?;
+                while self.peek() == Some(b'A') {
+                    self.advance();
+                    let (_, r, _, r_ok) = self.parse_digits_and_fact_f64()?;
+                    if !has_uval
+                        || !r_ok
+                        || uval > MAX_PERMUTATION
+                        || r > MAX_PERMUTATION
+                        || r > uval
+                    {
+                        return None;
                     }
+                    uval = PERM_LUT[uval as usize][r as usize];
+                    fval = uval as f64;
+                    has_uval = true;
+                    pending_lz = false;
                 }
-                if self.pos - start > 1 && self.bytes[start] == b'0' {
+                if pending_lz {
                     return None;
                 }
-                Some(value)
+                Some(fval)
             }
             _ => None,
         }

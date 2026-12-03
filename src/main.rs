@@ -253,9 +253,11 @@ fn main() -> Result<()> {
                 }
             } else if let Some(path) = output {
                 // Stream all solutions to file as JSONL; never held in memory.
+                // `solve_to_writer` already buffers large (64-512 KiB) chunks on
+                // a dedicated writer thread, so pass the `File` directly.
                 use std::io::Write;
                 let parallel_solver = ParallelSolver::new(solver, Some(num_threads));
-                let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                let file = std::fs::File::create(&path)?;
                 // Writing to a local file: nothing to cancel, so pass a flag that
                 // is never tripped.
                 let never = std::sync::atomic::AtomicBool::new(false);
