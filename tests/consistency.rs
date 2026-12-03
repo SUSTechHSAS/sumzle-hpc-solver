@@ -1286,3 +1286,183 @@ fn solve_branch_invalid_first_char_does_not_panic() {
     assert!(results.is_empty());
     assert_eq!(searched, 0);
 }
+
+// =========================================================================
+// MITM + Branch-and-Bound + Pooled Writer consistency & error-handling tests
+// =========================================================================
+
+#[test]
+fn test_mitm_top_n_and_streaming_match_sequential_lengths_3_to_7() {
+    use sumzle_solver::api::{compute_char_probabilities, compute_recommended};
+
+    for length in 3..=7 {
+        let (expected, expected_searched) = solve_sorted(length, 1);
+
+        // 1. Streaming (both single-threaded and multi-threaded) matches full set & searched_count.
+        for threads in [1, 4] {
+            let mut out = Vec::new();
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let ps = ParallelSolver::new(Solver::new(length, empty_gk(length)), Some(threads));
+            let (written, searched) = ps.solve_to_writer(&mut out, &never).unwrap();
+            assert_eq!(
+                written as usize,
+                expected.len(),
+                "L={length} t={threads}: streamed count mismatch"
+            );
+            assert_eq!(
+                searched, expected_searched,
+                "L={length} t={threads}: streamed searched_count mismatch"
+            );
+            let text = String::from_utf8(out).unwrap();
+            let mut got: Vec<String> = text
+                .lines()
+                .map(|l| {
+                    let start = l.find(":\"").unwrap() + 2;
+                    let end = l.rfind("\"}").unwrap();
+                    l[start..end].to_string()
+                })
+                .collect();
+            got.sort();
+            assert_eq!(
+                got, expected,
+                "L={length} t={threads}: streamed solution set mismatch"
+            );
+        }
+
+        // 2. Top-N matches full-set probabilities, found_count, searched_count, and max score.
+        let probs = compute_char_probabilities(&expected);
+        let rec = compute_recommended(&expected, &probs).unwrap();
+        let ps1 = ParallelSolver::new(Solver::new(length, empty_gk(length)), Some(1));
+        let ps4 = ParallelSolver::new(Solver::new(length, empty_gk(length)), Some(4));
+        let (top1, counts1, srch1) = ps1.solve_top_n_with_counts(50);
+        let (top4, counts4, srch4) = ps4.solve_top_n_with_counts(50);
+        assert_eq!(top1, top4, "L={length}: t=1 and t=4 top-50 must match");
+        assert_eq!(counts1.total, expected.len() as u64);
+        assert_eq!(counts4.total, expected.len() as u64);
+        assert_eq!(counts1.char_counts, counts4.char_counts);
+        assert_eq!(srch1, expected_searched);
+        assert_eq!(srch4, expected_searched);
+
+        // Verify top-1 matches compute_recommended's score.
+        let (all_scored, _) = ps4.solve_top_n(expected.len() + 1);
+        let rec_score = all_scored
+            .iter()
+            .find(|(_, s)| *s == rec)
+            .map(|(sc, _)| *sc)
+            .unwrap();
+        assert_eq!(
+            top4[0].0, rec_score,
+            "L={length}: top-1 score must match max"
+        );
+    }
+}
+
+#[test]
+fn test_constrained_top_n_and_streaming_match_sequential() {
+    use sumzle_solver::api::{compute_char_probabilities, compute_recommended};
+
+    let gk = gk_from_row(
+        7,
+        &[
+            ('1', TileState::Present),
+            ('+', TileState::Present),
+            ('2', TileState::Empty),
+            ('*', TileState::Empty),
+            ('3', TileState::Empty),
+            ('=', TileState::Empty),
+            ('7', TileState::Empty),
+        ],
+    );
+
+    let (mut expected, expected_searched) = Solver::new(7, gk.clone()).solve();
+    expected.sort();
+    assert!(!expected.is_empty());
+
+    // Constrained streaming matches sequential set & searched count.
+    let mut out = Vec::new();
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let ps = ParallelSolver::new(Solver::new(7, gk.clone()), Some(4));
+    let (written, searched) = ps.solve_to_writer(&mut out, &never).unwrap();
+    assert_eq!(written as usize, expected.len());
+    assert_eq!(searched, expected_searched);
+    let text = String::from_utf8(out).unwrap();
+    let mut got: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let start = l.find(":\"").unwrap() + 2;
+            let end = l.rfind("\"}").unwrap();
+            l[start..end].to_string()
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, expected);
+
+    // Constrained Top-N (with Branch-and-Bound Pass 2) matches t=1 and t=4 and compute_recommended.
+    let ps1 = ParallelSolver::new(Solver::new(7, gk.clone()), Some(1));
+    let ps4 = ParallelSolver::new(Solver::new(7, gk.clone()), Some(4));
+    let (top1, counts1, srch1) = ps1.solve_top_n_with_counts(25);
+    let (top4, counts4, srch4) = ps4.solve_top_n_with_counts(25);
+    assert_eq!(top1, top4);
+    assert_eq!(counts1.total, expected.len() as u64);
+    assert_eq!(counts4.total, expected.len() as u64);
+    assert_eq!(srch1, expected_searched);
+    assert_eq!(srch4, expected_searched);
+
+    let probs = compute_char_probabilities(&expected);
+    let rec = compute_recommended(&expected, &probs).unwrap();
+    let (all_scored, _) = ps4.solve_top_n(expected.len() + 1);
+    let rec_score = all_scored
+        .iter()
+        .find(|(_, s)| *s == rec)
+        .map(|(sc, _)| *sc)
+        .unwrap();
+    assert_eq!(top4[0].0, rec_score);
+}
+
+#[test]
+fn test_streaming_propagates_io_error_without_deadlock() {
+    struct FailAfter {
+        remaining: usize,
+    }
+    impl std::io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated broken pipe",
+                ));
+            }
+            let take = buf.len().min(self.remaining);
+            self.remaining -= take;
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Test both unconstrained MITM streaming (L=7) and constrained streaming (L=7).
+    for constrained in [false, true] {
+        let gk = if constrained {
+            gk_from_row(7, &[('1', TileState::Present)])
+        } else {
+            empty_gk(7)
+        };
+        let ps = ParallelSolver::new(Solver::new(7, gk), Some(4));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let res = ps.solve_to_writer(FailAfter { remaining: 1024 }, &never);
+        assert!(
+            res.is_err(),
+            "constrained={constrained}: write error must be surfaced"
+        );
+    }
+}
+
+#[test]
+fn test_streaming_cancellation_stops_cleanly() {
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let ps = ParallelSolver::new(Solver::new(8, empty_gk(8)), Some(4));
+    let mut out = Vec::new();
+    let res = ps.solve_to_writer(&mut out, &cancelled);
+    assert!(res.is_ok(), "cancelled streaming should exit cleanly");
+}

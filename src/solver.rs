@@ -1,9 +1,10 @@
 //! Brute-force search solver with pruning for Sumzle
 
-use crate::evaluator::{evaluate_expression_solver_bytes, is_integer};
+use crate::evaluator::evaluate_solver_int;
+use crate::mitm::{format_eq_rhs_exact, ScoreModel, SharedThreshold, SCORE_EPS};
 use crate::types::*;
 
-const CHARSET_LEN: usize = 24;
+pub(crate) const CHARSET_LEN: usize = 24;
 const NO_CHAR: u8 = 0;
 const INVALID_INDEX: u8 = u8::MAX;
 
@@ -36,7 +37,7 @@ const fn build_char_index() -> [u8; 256] {
     table
 }
 
-const CHAR_INDEX: [u8; 256] = build_char_index();
+pub(crate) const CHAR_INDEX: [u8; 256] = build_char_index();
 
 /// Inverse of [`CHAR_INDEX`]: maps a charset index back to its ASCII byte.
 /// Used to tie-break by character (ASCII) value so the top-N scoring matches
@@ -54,7 +55,7 @@ const fn build_index_to_char() -> [u8; CHARSET_LEN] {
     table
 }
 
-const CHAR_FROM_INDEX: [u8; CHARSET_LEN] = build_index_to_char();
+pub(crate) const CHAR_FROM_INDEX: [u8; CHARSET_LEN] = build_index_to_char();
 
 const FLOOR_NO_SLASH: &[u8] = b"0123456789/";
 const FLOOR_WITH_SLASH: &[u8] = b"0123456789]";
@@ -247,13 +248,12 @@ impl TopNSink {
             n,
             probs,
             top5_mask,
-            heap: std::collections::BinaryHeap::new(),
+            heap: std::collections::BinaryHeap::with_capacity(n.min(4096)),
         }
     }
 
     #[inline]
-    fn score(&self, expr: &[u8]) -> f64 {
-        let mut mask = unique_char_mask(expr);
+    pub(crate) fn score_mask(&self, mut mask: u32) -> f64 {
         let mut score = 0.0f64;
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
@@ -266,45 +266,109 @@ impl TopNSink {
         score
     }
 
+    #[inline]
+    fn score(&self, expr: &[u8]) -> f64 {
+        self.score_mask(unique_char_mask(expr))
+    }
+
+    /// Current minimum kept score once the heap has reached capacity `n`, or
+    /// `-inf` if fewer than `n` solutions have been collected so far.
+    #[inline]
+    pub(crate) fn min_threshold(&self) -> f64 {
+        if self.n == 0 {
+            return f64::INFINITY;
+        }
+        if self.heap.len() < self.n {
+            return f64::NEG_INFINITY;
+        }
+        self.heap.peek().map_or(f64::NEG_INFINITY, |r| r.0.score)
+    }
+
     fn push_scored(&mut self, item: ScoredSolution) {
         if self.n == 0 {
             return;
         }
         if self.heap.len() < self.n {
             self.heap.push(std::cmp::Reverse(item));
-        } else if let Some(std::cmp::Reverse(min)) = self.heap.peek() {
-            if item > *min {
-                self.heap.pop();
-                self.heap.push(std::cmp::Reverse(item));
+        } else if let Some(mut min) = self.heap.peek_mut() {
+            if item > min.0 {
+                min.0 = item;
             }
         }
     }
 
-    /// Whether a solution with this score/expression would be retained, decided
-    /// without allocating. Mirrors `push_scored`'s keep condition exactly so the
-    /// owned `String` is only built for solutions that actually survive — the
-    /// vast majority of candidates in a large search are discarded here for free.
+    /// Accept a solution whose exact score has already been computed, reusing
+    /// the evicted entry's `String` allocation on replacement.
     #[inline]
-    fn would_keep(&self, score: f64, expr: &[u8]) -> bool {
+    pub(crate) fn accept_with_score(&mut self, score: f64, expr: &[u8]) {
         if self.n == 0 {
-            return false;
+            return;
         }
         if self.heap.len() < self.n {
-            return true;
+            let s = unsafe { std::str::from_utf8_unchecked(expr) };
+            self.heap.push(std::cmp::Reverse(ScoredSolution {
+                score,
+                expr: s.to_owned(),
+            }));
+            return;
         }
-        match self.heap.peek() {
-            Some(std::cmp::Reverse(min)) => match score.total_cmp(&min.score) {
+        if let Some(mut min) = self.heap.peek_mut() {
+            let keep = match score.total_cmp(&min.0.score) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                // Tie on score: keep only if this expression is lexicographically
-                // smaller than the current minimum's (the smaller expression is
-                // preferred, matching `ScoredSolution`'s eviction order).
                 std::cmp::Ordering::Equal => {
                     let s = unsafe { std::str::from_utf8_unchecked(expr) };
-                    s < min.expr.as_str()
+                    s < min.0.expr.as_str()
                 }
-            },
-            None => true,
+            };
+            if keep {
+                let s = unsafe { std::str::from_utf8_unchecked(expr) };
+                min.0.score = score;
+                min.0.expr.clear();
+                min.0.expr.push_str(s);
+            }
+        }
+    }
+
+    /// Accept a solution assembled from `lhs`, `op`, and `rhs` without
+    /// building an intermediate `String` or scratch buffer unless kept.
+    #[inline]
+    pub(crate) fn accept_parts_with_score(&mut self, score: f64, lhs: &[u8], op: u8, rhs: &[u8]) {
+        if self.n == 0 {
+            return;
+        }
+        if self.heap.len() < self.n {
+            let mut s = String::with_capacity(lhs.len() + 1 + rhs.len());
+            // Safety: lhs, op, rhs are ASCII Sumzle bytes.
+            unsafe {
+                let v = s.as_mut_vec();
+                v.extend_from_slice(lhs);
+                v.push(op);
+                v.extend_from_slice(rhs);
+            }
+            self.heap
+                .push(std::cmp::Reverse(ScoredSolution { score, expr: s }));
+            return;
+        }
+        if let Some(mut min) = self.heap.peek_mut() {
+            let keep = match score.total_cmp(&min.0.score) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    cmp_parts_vs_bytes(lhs, op, rhs, min.0.expr.as_bytes())
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if keep {
+                min.0.score = score;
+                min.0.expr.clear();
+                unsafe {
+                    let v = min.0.expr.as_mut_vec();
+                    v.extend_from_slice(lhs);
+                    v.push(op);
+                    v.extend_from_slice(rhs);
+                }
+            }
         }
     }
 
@@ -331,19 +395,28 @@ impl TopNSink {
     }
 }
 
+#[inline]
+fn cmp_parts_vs_bytes(lhs: &[u8], op: u8, rhs: &[u8], other: &[u8]) -> std::cmp::Ordering {
+    let l = lhs.len();
+    let cmp_l = lhs.cmp(&other[..l.min(other.len())]);
+    if cmp_l != std::cmp::Ordering::Equal {
+        return cmp_l;
+    }
+    if other.len() <= l {
+        return std::cmp::Ordering::Greater;
+    }
+    let cmp_op = op.cmp(&other[l]);
+    if cmp_op != std::cmp::Ordering::Equal {
+        return cmp_op;
+    }
+    rhs.cmp(&other[l + 1..])
+}
+
 impl SolutionSink for TopNSink {
     #[inline]
     fn accept(&mut self, expr: &[u8]) {
         let score = self.score(expr);
-        // Skip the allocation entirely for solutions that cannot make the cut.
-        if !self.would_keep(score, expr) {
-            return;
-        }
-        let s = unsafe { std::str::from_utf8_unchecked(expr) };
-        self.push_scored(ScoredSolution {
-            score,
-            expr: s.to_owned(),
-        });
+        self.accept_with_score(score, expr);
     }
 }
 
@@ -419,11 +492,28 @@ impl<W: std::io::Write> SolutionSink for JsonlSink<'_, W> {
         if self.error.is_some() {
             return;
         }
+        let line_len = expr.len() + 16;
+        if self.buf.len() + line_len > self.buf.capacity() {
+            self.flush_buf();
+            if self.error.is_some() {
+                return;
+            }
+            if line_len > self.buf.capacity() {
+                self.buf.reserve(line_len);
+            }
+        }
         // No Sumzle charset character requires JSON string escaping, so the
-        // expression can be embedded verbatim between quotes.
-        self.buf.extend_from_slice(b"{\"solution\":\"");
-        self.buf.extend_from_slice(expr);
-        self.buf.extend_from_slice(b"\"}\n");
+        // expression can be embedded verbatim between quotes in one write.
+        let cur_len = self.buf.len();
+        unsafe {
+            let dst = self.buf.as_mut_ptr().add(cur_len);
+            std::ptr::copy_nonoverlapping(b"{\"solution\":\"".as_ptr(), dst, 13);
+            std::ptr::copy_nonoverlapping(expr.as_ptr(), dst.add(13), expr.len());
+            *dst.add(13 + expr.len()) = b'"';
+            *dst.add(14 + expr.len()) = b'}';
+            *dst.add(15 + expr.len()) = b'\n';
+            self.buf.set_len(cur_len + line_len);
+        }
         self.count += 1;
         if self.buf.len() >= self.flush_at {
             self.flush_buf();
@@ -431,15 +521,29 @@ impl<W: std::io::Write> SolutionSink for JsonlSink<'_, W> {
     }
 }
 
+const ALL_CHARS_MASK: u32 = (1u32 << CHARSET_LEN) - 1;
+const BIT_EQ_M: u32 = 1u32 << 16;
+const BIT_CLOSE_PAREN_M: u32 = 1u32 << 18;
+const BIT_CLOSE_FLOOR_M: u32 = 1u32 << 21;
+const BIT_GT_M: u32 = 1u32 << 22;
+
 #[derive(Debug, Clone)]
 struct PreparedKnowledge {
     fixed_chars: Vec<u8>,
     cannot_be_at_masks: Vec<u32>,
     globally_forbidden_mask: u32,
-    min_counts: [u8; CHARSET_LEN],
+    /// Per-position allowed character bitmask combining fixed, forbidden, and cannot-be-at.
+    allowed_masks: Vec<u32>,
+    /// Bitwise OR of `allowed_masks[i..length]` (`suffix_avail_masks[length] == 0`).
+    suffix_avail_masks: Vec<u32>,
+    /// Bitwise OR of `allowed_masks[i..length-1]` for main-operator reachability.
+    suffix_main_op_masks: Vec<u32>,
+    required_counts: [u8; CHARSET_LEN],
     exact_counts: [u8; CHARSET_LEN],
     exact_mask: u32,
-    constrained_indices: Vec<usize>,
+    initial_deficit: u8,
+    initial_unmet_mask: u32,
+    initial_full_exact_mask: u32,
     unconstrained: bool,
 }
 
@@ -447,12 +551,6 @@ impl PreparedKnowledge {
     fn new(length: usize, gk: &GlobalKnowledge) -> Self {
         let mut fixed_chars = vec![NO_CHAR; length];
         for (i, fixed) in gk.fixed_chars.iter().enumerate() {
-            // A fixed char comes from a `Correct` tile, which is untrusted
-            // API/CLI input and may carry a byte outside the Sumzle charset.
-            // Such a byte must never reach the search: `idx_of`/`char_mask`
-            // would map it to `INVALID_INDEX` (255) and index out of bounds.
-            // Drop it (no constraint) to match how the other constraint paths
-            // skip unrepresentable characters.
             fixed_chars[i] = fixed
                 .filter(|&c| idx_of_char(c).is_some())
                 .map(|c| c as u8)
@@ -497,26 +595,66 @@ impl PreparedKnowledge {
             }
         }
 
-        let mut constrained_indices = Vec::new();
+        let mut required_counts = [0u8; CHARSET_LEN];
+        let mut initial_deficit: u8 = 0;
+        let mut initial_unmet_mask: u32 = 0;
+        let mut initial_full_exact_mask: u32 = 0;
         for idx in 0..CHARSET_LEN {
-            if constrained_mask & (1u32 << idx) != 0 {
-                constrained_indices.push(idx);
+            let req = if exact_mask & (1u32 << idx) != 0 {
+                if exact_counts[idx] == 0 {
+                    initial_full_exact_mask |= 1u32 << idx;
+                }
+                exact_counts[idx].max(min_counts[idx])
+            } else {
+                min_counts[idx]
+            };
+            required_counts[idx] = req;
+            if req > 0 {
+                initial_deficit = initial_deficit.saturating_add(req);
+                initial_unmet_mask |= 1u32 << idx;
+            }
+        }
+
+        let mut allowed_masks = vec![0u32; length];
+        for i in 0..length {
+            let base = if fixed_chars[i] != NO_CHAR {
+                char_mask(fixed_chars[i])
+            } else {
+                ALL_CHARS_MASK
+            };
+            allowed_masks[i] = base & !globally_forbidden_mask & !cannot_be_at_masks[i];
+        }
+
+        let mut suffix_avail_masks = vec![0u32; length + 1];
+        for i in (0..length).rev() {
+            suffix_avail_masks[i] = suffix_avail_masks[i + 1] | allowed_masks[i];
+        }
+
+        let mut suffix_main_op_masks = vec![0u32; length + 1];
+        if length >= 2 {
+            for i in (0..length - 1).rev() {
+                suffix_main_op_masks[i] = suffix_main_op_masks[i + 1] | allowed_masks[i];
             }
         }
 
         let unconstrained = fixed_chars.iter().all(|&ch| ch == NO_CHAR)
             && cannot_be_at_masks.iter().all(|&mask| mask == 0)
             && globally_forbidden_mask == 0
-            && constrained_indices.is_empty();
+            && constrained_mask == 0;
 
         Self {
             fixed_chars,
             cannot_be_at_masks,
             globally_forbidden_mask,
-            min_counts,
+            allowed_masks,
+            suffix_avail_masks,
+            suffix_main_op_masks,
+            required_counts,
             exact_counts,
             exact_mask,
-            constrained_indices,
+            initial_deficit,
+            initial_unmet_mask,
+            initial_full_exact_mask,
             unconstrained,
         }
     }
@@ -531,28 +669,35 @@ impl PreparedKnowledge {
         self.cannot_be_at_masks[index] & char_mask(ch) != 0
     }
 
+    /// Recompute `(deficit, unmet_mask, full_exact_mask)` from a populated
+    /// `char_counts` array (used when resuming from a `Branch` or `solve_branch`).
     #[inline]
-    fn counts_can_still_succeed(&self, counts: &[u8; CHARSET_LEN], remaining_slots: usize) -> bool {
-        for &idx in &self.constrained_indices {
-            let current = counts[idx] as usize;
+    fn count_state(&self, counts: &[u8; CHARSET_LEN]) -> Option<(u8, u32, u32)> {
+        let mut deficit: u8 = 0;
+        let mut unmet_mask: u32 = 0;
+        let mut full_exact_mask: u32 = 0;
+        for (idx, &c) in counts.iter().enumerate() {
             if self.exact_mask & (1u32 << idx) != 0 {
-                let exact = self.exact_counts[idx] as usize;
-                if current > exact || current + remaining_slots < exact {
-                    return false;
+                let ex = self.exact_counts[idx];
+                if c > ex {
+                    return None;
                 }
-            } else {
-                let min = self.min_counts[idx] as usize;
-                if current + remaining_slots < min {
-                    return false;
+                if c == ex {
+                    full_exact_mask |= 1u32 << idx;
                 }
             }
+            let req = self.required_counts[idx];
+            if c < req {
+                deficit = deficit.saturating_add(req - c);
+                unmet_mask |= 1u32 << idx;
+            }
         }
-        true
+        Some((deficit, unmet_mask, full_exact_mask))
     }
 }
 
 #[inline]
-fn idx_of(ch: u8) -> usize {
+pub(crate) fn idx_of(ch: u8) -> usize {
     let idx = CHAR_INDEX[ch as usize];
     debug_assert_ne!(idx, INVALID_INDEX, "invalid Sumzle character: {ch}");
     idx as usize
@@ -615,7 +760,7 @@ fn unconstrained_solution_capacity(length: usize) -> usize {
 }
 
 #[inline]
-fn write_i64_decimal(n: i64, out: &mut [u8; 20]) -> usize {
+pub(crate) fn write_i64_decimal(n: i64, out: &mut [u8; 20]) -> usize {
     let mut value = n.unsigned_abs();
     let mut tmp = [0u8; 20];
     let mut idx = tmp.len();
@@ -1022,7 +1167,7 @@ fn can_place_char(
 
     // Main operator rules
     if is_main_operator_b(ch) {
-        if main_op_so_far.is_some() {
+        if main_op_so_far.is_some() || stack_len != 0 {
             return false;
         }
         if index == 0 || index >= length - 1 {
@@ -1053,12 +1198,89 @@ fn can_place_char(
     true
 }
 
+trait InternalSink {
+    fn accept_expr(&mut self, expr: &[u8]);
+    #[inline]
+    fn can_beat(&self, _cur_w: f64, _rank_used: u32, _rem: usize) -> bool {
+        true
+    }
+    #[inline]
+    fn step_score(&self, _ch_idx: usize, _cur_w: f64, _rank_used: u32) -> (f64, u32) {
+        (0.0, 0)
+    }
+}
+
+struct PlainSink<'a, S: SolutionSink>(&'a mut S);
+
+impl<S: SolutionSink> InternalSink for PlainSink<'_, S> {
+    #[inline(always)]
+    fn accept_expr(&mut self, expr: &[u8]) {
+        self.0.accept(expr);
+    }
+}
+
+struct PrunedTopNSink<'a> {
+    sink: &'a mut TopNSink,
+    model: &'a ScoreModel,
+    shared: &'a SharedThreshold,
+    threshold: f64,
+}
+
+impl<'a> PrunedTopNSink<'a> {
+    fn new(sink: &'a mut TopNSink, model: &'a ScoreModel, shared: &'a SharedThreshold) -> Self {
+        let local = sink.min_threshold();
+        let sh = shared.load();
+        let threshold = local.max(sh);
+        if local > sh {
+            shared.raise(local);
+        }
+        Self {
+            sink,
+            model,
+            shared,
+            threshold,
+        }
+    }
+}
+
+impl InternalSink for PrunedTopNSink<'_> {
+    #[inline]
+    fn accept_expr(&mut self, expr: &[u8]) {
+        self.sink.accept(expr);
+        let new_min = self.sink.min_threshold();
+        if new_min > self.threshold {
+            self.threshold = new_min;
+            self.shared.raise(new_min);
+        }
+    }
+
+    #[inline(always)]
+    fn can_beat(&self, cur_w: f64, rank_used: u32, rem: usize) -> bool {
+        if self.threshold <= 0.0 {
+            return true;
+        }
+        self.model.upper_bound(cur_w, rank_used, rem) + SCORE_EPS >= self.threshold
+    }
+
+    #[inline(always)]
+    fn step_score(&self, ch_idx: usize, cur_w: f64, rank_used: u32) -> (f64, u32) {
+        let rbit = self.model.rank_bit[ch_idx];
+        let nw = if (rank_used & rbit) == 0 {
+            cur_w + self.model.weights[ch_idx]
+        } else {
+            cur_w
+        };
+        (nw, rank_used | rbit)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn complete_eq_rhs<S: SolutionSink>(
+fn complete_eq_rhs<S: InternalSink>(
     length: usize,
     main_op_index: usize,
     expr: &mut [u8],
     char_counts: &mut [u8; CHARSET_LEN],
+    deficit: u8,
     prepared: &PreparedKnowledge,
     rhs: &[u8],
     sink: &mut S,
@@ -1068,17 +1290,15 @@ fn complete_eq_rhs<S: SolutionSink>(
 
     let mut filled = 0usize;
     let mut valid = true;
+    let mut rem_deficit = deficit;
     for (offset, &ch) in rhs.iter().enumerate() {
         let pos = main_op_index + 1 + offset;
-        if prepared.is_globally_forbidden(ch)
-            || prepared.cannot_be_at(pos, ch)
-            || (prepared.fixed_chars[pos] != NO_CHAR && prepared.fixed_chars[pos] != ch)
-        {
+        let ch_idx = idx_of(ch);
+        if (prepared.allowed_masks[pos] & (1u32 << ch_idx)) == 0 {
             valid = false;
             break;
         }
 
-        let ch_idx = idx_of(ch);
         if prepared.exact_mask & (1u32 << ch_idx) != 0
             && char_counts[ch_idx] >= prepared.exact_counts[ch_idx]
         {
@@ -1087,13 +1307,16 @@ fn complete_eq_rhs<S: SolutionSink>(
         }
 
         expr[pos] = ch;
+        if char_counts[ch_idx] < prepared.required_counts[ch_idx] {
+            rem_deficit -= 1;
+        }
         char_counts[ch_idx] += 1;
         filled += 1;
     }
 
-    if valid && prepared.counts_can_still_succeed(char_counts, 0) {
+    if valid && rem_deficit == 0 {
         *searched_count += 1;
-        sink.accept(expr);
+        sink.accept_expr(expr);
     }
 
     for &ch in &rhs[..filled] {
@@ -1120,6 +1343,19 @@ pub struct Branch {
     num_leading_zero: bool,
 }
 
+impl Branch {
+    /// Tight score upper bound for ordering branches descending in constrained
+    /// Top-N Pass 2 so high-scoring solutions seed `SharedThreshold` early.
+    pub(crate) fn prefix_score_upper_bound(&self, length: usize, model: &ScoreModel) -> f64 {
+        let mut mask = 0u32;
+        for &ch in &self.prefix {
+            mask |= 1u32 << idx_of(ch);
+        }
+        let (w, rm) = model.eval_mask(mask);
+        model.upper_bound(w, rm, length - self.prefix.len())
+    }
+}
+
 /// The main solver struct
 pub struct Solver {
     pub length: usize,
@@ -1135,6 +1371,11 @@ impl Solver {
             gk,
             prepared,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_unconstrained(&self) -> bool {
+        self.prepared.unconstrained
     }
 
     /// Solve with single-threaded brute force
@@ -1158,8 +1399,9 @@ impl Solver {
         let mut char_counts = [0u8; CHARSET_LEN];
         let mut bracket_stack: Vec<u8> = vec![NO_CHAR; self.length];
         let mut no_branches: Vec<Branch> = Vec::new();
+        let mut psink = PlainSink(sink);
 
-        self.recursive_search(
+        self.recursive_search::<_, false>(
             0,
             &mut expr,
             None,
@@ -1167,6 +1409,9 @@ impl Solver {
             0,
             None,
             &mut char_counts,
+            self.prepared.initial_deficit,
+            self.prepared.initial_unmet_mask,
+            self.prepared.initial_full_exact_mask,
             FloorContext::new(),
             &mut bracket_stack,
             0,
@@ -1174,7 +1419,9 @@ impl Solver {
             0,
             0,
             false,
-            sink,
+            0.0,
+            0,
+            &mut psink,
             &mut searched_count,
             usize::MAX,
             &mut no_branches,
@@ -1184,7 +1431,7 @@ impl Solver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recursive_search<S: SolutionSink>(
+    fn recursive_search<S: InternalSink, const PRUNE_SCORE: bool>(
         &self,
         index: usize,
         expr: &mut [u8],
@@ -1193,6 +1440,9 @@ impl Solver {
         main_op_index: usize,
         main_lhs_value: Option<i64>,
         char_counts: &mut [u8; CHARSET_LEN],
+        deficit: u8,
+        unmet_mask: u32,
+        full_exact_mask: u32,
         floor_ctx: FloorContext,
         bracket_stack: &mut [u8],
         stack_len: usize,
@@ -1200,6 +1450,8 @@ impl Solver {
         current_num_len: u8,
         current_num_value: i64,
         current_num_leading_zero: bool,
+        cur_w: f64,
+        rank_used: u32,
         sink: &mut S,
         searched_count: &mut u64,
         // Branch-collection cutoff: when `index == branch_depth`, snapshot the
@@ -1223,19 +1475,20 @@ impl Solver {
             return;
         }
         let remaining_slots = self.length - index;
-        if !prepared.counts_can_still_succeed(char_counts, remaining_slots) {
+        if (deficit as usize) > remaining_slots
+            || (unmet_mask & prepared.suffix_avail_masks[index]) != unmet_mask
+        {
+            return;
+        }
+        if PRUNE_SCORE && !sink.can_beat(cur_w, rank_used, remaining_slots) {
             return;
         }
 
         if main_op_so_far.is_none() {
+            if (prepared.suffix_main_op_masks[index] & (BIT_EQ_M | BIT_GT_M)) == 0 {
+                return;
+            }
             let min_needed = if floor_ctx.in_floor {
-                // Slots still required: close the floor, then the main operator
-                // and at least one RHS digit (2). To close the floor we need at
-                // least `]` (1) when the denominator digit is already placed; the
-                // numerator/slash/denominator may still be pending, but this must
-                // stay a *lower* bound or valid completions (e.g. `[7/2]=3`) get
-                // pruned. has_slash ⇒ as few as 1 more char (`]`); otherwise at
-                // least `/d]` (3).
                 2 + if floor_ctx.has_slash_in_current_floor {
                     1
                 } else {
@@ -1252,17 +1505,17 @@ impl Solver {
                 return;
             }
         } else if floor_ctx.in_floor {
-            // RHS of `>` may contain a floor (e.g. `5>[2/3]`). Same lower-bound
-            // reasoning: with a slash already present, as little as `]` (1) may
-            // remain; without one, at least `/d]` (3).
-            let min_needed = if floor_ctx.has_slash_in_current_floor {
-                1
-            } else {
-                3
-            };
+            let min_needed = stack_len.saturating_sub(1)
+                + if floor_ctx.has_slash_in_current_floor {
+                    1
+                } else {
+                    3
+                };
             if remaining_slots < min_needed {
                 return;
             }
+        } else if remaining_slots < stack_len {
+            return;
         }
 
         if index == self.length {
@@ -1277,14 +1530,36 @@ impl Solver {
             let right_side = &expr[main_op_index + 1..];
             let valid = match main_op {
                 b'=' => false,
-                b'>' => evaluate_expression_solver_bytes(right_side)
-                    .is_some_and(|rv| is_integer(rv) && lhs_value > rv as i64),
+                b'>' => evaluate_solver_int(right_side).is_some_and(|rv| lhs_value > rv),
                 _ => false,
             };
 
             if valid {
-                sink.accept(expr);
+                sink.accept_expr(expr);
             }
+            return;
+        }
+
+        // Fast bitmask pre-filter for this position: combines fixed/forbidden/
+        // cannot-be-at, exact-count exhaustion, deficit-equality forcing,
+        // digit-continuation limits, bracket stack, and main-op availability.
+        let mut pos_mask = prepared.allowed_masks[index] & !full_exact_mask;
+        if (deficit as usize) == remaining_slots {
+            pos_mask &= unmet_mask;
+        }
+        if stack_len == 0 {
+            pos_mask &= !(BIT_CLOSE_PAREN_M | BIT_CLOSE_FLOOR_M);
+        }
+        if main_op_so_far.is_some() || stack_len != 0 {
+            pos_mask &= !(BIT_EQ_M | BIT_GT_M);
+        }
+        if main_op_so_far != Some(b'=')
+            && prev_char.is_some_and(is_digit_b)
+            && (current_num_leading_zero || current_num_value >= 4)
+        {
+            pos_mask &= !0x3FF;
+        }
+        if pos_mask == 0 {
             return;
         }
 
@@ -1299,8 +1574,14 @@ impl Solver {
             &mut candidates,
         );
 
+        let mut cached_lhs: Option<Option<i64>> = None;
+
         for &ch in &candidates[..candidate_count] {
             let ch_idx = idx_of(ch);
+            let ch_bit = 1u32 << ch_idx;
+            if (pos_mask & ch_bit) == 0 {
+                continue;
+            }
             if !can_place_char(
                 ch,
                 ch_idx,
@@ -1320,46 +1601,75 @@ impl Solver {
                 continue;
             }
 
+            let (next_w, next_rm) = if PRUNE_SCORE {
+                let (nw, nrm) = sink.step_score(ch_idx, cur_w, rank_used);
+                if !sink.can_beat(nw, nrm, remaining_slots - 1) {
+                    continue;
+                }
+                (nw, nrm)
+            } else {
+                (0.0, 0)
+            };
+
             expr[index] = ch;
-            char_counts[ch_idx] += 1;
+            let prev_cnt = char_counts[ch_idx];
+            let new_cnt = prev_cnt + 1;
+            char_counts[ch_idx] = new_cnt;
+            let req = prepared.required_counts[ch_idx];
+            let (next_deficit, next_unmet) = if prev_cnt < req {
+                let nd = deficit - 1;
+                let nu = if new_cnt == req {
+                    unmet_mask & !ch_bit
+                } else {
+                    unmet_mask
+                };
+                (nd, nu)
+            } else {
+                (deficit, unmet_mask)
+            };
+            let next_full_exact = if (prepared.exact_mask & ch_bit) != 0
+                && new_cnt >= prepared.exact_counts[ch_idx]
+            {
+                full_exact_mask | ch_bit
+            } else {
+                full_exact_mask
+            };
 
             let next_floor_ctx = update_floor_context(ch, floor_ctx);
             let mut new_main_lhs_value = main_lhs_value;
             let new_main_op = if is_main_operator_b(ch) {
-                let Some(lhs_value) = evaluate_expression_solver_bytes(&expr[..index]) else {
-                    char_counts[ch_idx] -= 1;
+                let lhs_opt = match cached_lhs {
+                    Some(v) => v,
+                    None => {
+                        let v = evaluate_solver_int(&expr[..index]);
+                        cached_lhs = Some(v);
+                        v
+                    }
+                };
+                let Some(lhs_value) = lhs_opt else {
+                    char_counts[ch_idx] = prev_cnt;
                     expr[index] = NO_CHAR;
                     continue;
                 };
-                if !is_integer(lhs_value) {
-                    char_counts[ch_idx] -= 1;
-                    expr[index] = NO_CHAR;
-                    continue;
-                }
-                let lhs_value = lhs_value as i64;
                 if ch == b'=' {
                     let rhs_slots = self.length - index - 1;
-                    let mut rhs_buf = [0u8; 20];
-                    let rhs_len = if lhs_value == 0 && rhs_slots == 2 {
-                        rhs_buf[0] = b'-';
-                        rhs_buf[1] = b'0';
-                        2
-                    } else {
-                        write_i64_decimal(lhs_value, &mut rhs_buf)
-                    };
-                    if rhs_len == rhs_slots {
-                        complete_eq_rhs(
-                            self.length,
-                            index,
-                            expr,
-                            char_counts,
-                            prepared,
-                            &rhs_buf[..rhs_len],
-                            sink,
-                            searched_count,
-                        );
+                    if (next_deficit as usize) <= rhs_slots {
+                        let mut rhs_buf = [0u8; 20];
+                        if format_eq_rhs_exact(lhs_value, rhs_slots, &mut rhs_buf).is_some() {
+                            complete_eq_rhs(
+                                self.length,
+                                index,
+                                expr,
+                                char_counts,
+                                next_deficit,
+                                prepared,
+                                &rhs_buf[..rhs_slots],
+                                sink,
+                                searched_count,
+                            );
+                        }
                     }
-                    char_counts[ch_idx] -= 1;
+                    char_counts[ch_idx] = prev_cnt;
                     expr[index] = NO_CHAR;
                     continue;
                 }
@@ -1382,13 +1692,6 @@ impl Solver {
                 (0, 0, false)
             };
 
-            // Bracket stack is a shared scratch buffer reused across sibling
-            // branches. A push writes bracket_stack[stack_len]; a deeper branch
-            // that later closes this bracket and opens a different one can
-            // overwrite this slot, so we must save the previous occupant and
-            // restore it on backtrack — otherwise a sibling explored afterwards
-            // (e.g. the `0`/`(`/`[` candidates, which come last) would read a
-            // stale bracket type and wrongly reject a matching close bracket.
             let pushed_bracket = matches!(ch, b'(' | b'[');
             let saved_bracket_slot = if pushed_bracket {
                 bracket_stack[stack_len]
@@ -1404,7 +1707,7 @@ impl Solver {
                 _ => stack_len,
             };
 
-            self.recursive_search(
+            self.recursive_search::<S, PRUNE_SCORE>(
                 index + 1,
                 expr,
                 Some(ch),
@@ -1416,6 +1719,9 @@ impl Solver {
                 },
                 new_main_lhs_value,
                 char_counts,
+                next_deficit,
+                next_unmet,
+                next_full_exact,
                 next_floor_ctx,
                 bracket_stack,
                 next_stack_len,
@@ -1423,6 +1729,8 @@ impl Solver {
                 next_num_len,
                 next_num_value,
                 next_num_leading_zero,
+                next_w,
+                next_rm,
                 sink,
                 searched_count,
                 branch_depth,
@@ -1433,7 +1741,7 @@ impl Solver {
                 bracket_stack[stack_len] = saved_bracket_slot;
             }
 
-            char_counts[ch_idx] -= 1;
+            char_counts[ch_idx] = prev_cnt;
             expr[index] = NO_CHAR;
         }
     }
@@ -1518,6 +1826,10 @@ impl Solver {
 
         expr[0] = first;
         char_counts[idx_of(first)] += 1;
+        let Some((deficit, unmet_mask, full_exact_mask)) = self.prepared.count_state(&char_counts)
+        else {
+            return (Vec::new(), 0);
+        };
         let stack_len = match first {
             b'(' | b'[' => {
                 bracket_stack[0] = first;
@@ -1525,8 +1837,9 @@ impl Solver {
             }
             _ => 0,
         };
+        let mut psink = PlainSink(&mut results);
 
-        self.recursive_search(
+        self.recursive_search::<_, false>(
             1,
             &mut expr,
             Some(first),
@@ -1534,6 +1847,9 @@ impl Solver {
             0,
             None,
             &mut char_counts,
+            deficit,
+            unmet_mask,
+            full_exact_mask,
             floor_ctx,
             &mut bracket_stack,
             stack_len,
@@ -1545,7 +1861,9 @@ impl Solver {
                 0
             },
             first == b'0',
-            &mut results,
+            0.0,
+            0,
+            &mut psink,
             &mut searched_count,
             usize::MAX,
             &mut no_branches,
@@ -1579,8 +1897,9 @@ impl Solver {
         let mut expr: Vec<u8> = vec![NO_CHAR; self.length];
         let mut char_counts = [0u8; CHARSET_LEN];
         let mut bracket_stack: Vec<u8> = vec![NO_CHAR; self.length];
+        let mut psink = PlainSink(sink);
 
-        self.recursive_search(
+        self.recursive_search::<_, false>(
             0,
             &mut expr,
             None,
@@ -1588,6 +1907,9 @@ impl Solver {
             0,
             None,
             &mut char_counts,
+            self.prepared.initial_deficit,
+            self.prepared.initial_unmet_mask,
+            self.prepared.initial_full_exact_mask,
             FloorContext::new(),
             &mut bracket_stack,
             0,
@@ -1595,7 +1917,9 @@ impl Solver {
             0,
             0,
             false,
-            sink,
+            0.0,
+            0,
+            &mut psink,
             &mut searched_count,
             depth,
             &mut branches,
@@ -1623,13 +1947,18 @@ impl Solver {
         for &ch in &branch.prefix {
             char_counts[idx_of(ch)] += 1;
         }
+        let Some((deficit, unmet_mask, full_exact_mask)) = self.prepared.count_state(&char_counts)
+        else {
+            return 0;
+        };
         let stack_len = branch.bracket_stack.len();
         let mut bracket_stack: Vec<u8> = vec![NO_CHAR; self.length];
         bracket_stack[..stack_len].copy_from_slice(&branch.bracket_stack);
         let prev_char = branch.prefix.last().copied();
         let mut no_branches: Vec<Branch> = Vec::new();
+        let mut psink = PlainSink(sink);
 
-        self.recursive_search(
+        self.recursive_search::<_, false>(
             depth,
             &mut expr,
             prev_char,
@@ -1637,6 +1966,9 @@ impl Solver {
             branch.main_op_index,
             branch.main_lhs_value,
             &mut char_counts,
+            deficit,
+            unmet_mask,
+            full_exact_mask,
             branch.floor_ctx,
             &mut bracket_stack,
             stack_len,
@@ -1644,12 +1976,77 @@ impl Solver {
             branch.num_len,
             branch.num_value,
             branch.num_leading_zero,
-            sink,
+            0.0,
+            0,
+            &mut psink,
             &mut searched_count,
             usize::MAX,
             &mut no_branches,
         );
 
         searched_count
+    }
+
+    /// Branch-and-bound Top-N Pass-2 search from a `Branch` (used for
+    /// constrained puzzles and lengths beyond MITM range).
+    pub(crate) fn solve_from_prefix_top_n_pruned(
+        &self,
+        branch: &Branch,
+        sink: &mut TopNSink,
+        model: &ScoreModel,
+        shared: &SharedThreshold,
+    ) {
+        let depth = branch.prefix.len();
+        let mut searched_count: u64 = 0;
+        let mut expr: Vec<u8> = vec![NO_CHAR; self.length];
+        expr[..depth].copy_from_slice(&branch.prefix);
+        let mut char_counts = [0u8; CHARSET_LEN];
+        let mut mask = 0u32;
+        for &ch in &branch.prefix {
+            let idx = idx_of(ch);
+            char_counts[idx] += 1;
+            mask |= 1u32 << idx;
+        }
+        let Some((deficit, unmet_mask, full_exact_mask)) = self.prepared.count_state(&char_counts)
+        else {
+            return;
+        };
+        let (cur_w, rank_used) = model.eval_mask(mask);
+        let mut psink = PrunedTopNSink::new(sink, model, shared);
+        if !psink.can_beat(cur_w, rank_used, self.length - depth) {
+            return;
+        }
+
+        let stack_len = branch.bracket_stack.len();
+        let mut bracket_stack: Vec<u8> = vec![NO_CHAR; self.length];
+        bracket_stack[..stack_len].copy_from_slice(&branch.bracket_stack);
+        let prev_char = branch.prefix.last().copied();
+        let mut no_branches: Vec<Branch> = Vec::new();
+
+        self.recursive_search::<_, true>(
+            depth,
+            &mut expr,
+            prev_char,
+            branch.main_op,
+            branch.main_op_index,
+            branch.main_lhs_value,
+            &mut char_counts,
+            deficit,
+            unmet_mask,
+            full_exact_mask,
+            branch.floor_ctx,
+            &mut bracket_stack,
+            stack_len,
+            &self.prepared,
+            branch.num_len,
+            branch.num_value,
+            branch.num_leading_zero,
+            cur_w,
+            rank_used,
+            &mut psink,
+            &mut searched_count,
+            usize::MAX,
+            &mut no_branches,
+        );
     }
 }
