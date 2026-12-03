@@ -465,8 +465,8 @@ impl<'a> MitmScorePruner<'a> {
         max_other_gt_weight: f64,
     ) -> Self {
         let mut digit_rank_mask = 0u32;
-        for d in 0..10 {
-            digit_rank_mask |= model.rank_bit[d];
+        for &rb in &model.rank_bit[..10] {
+            digit_rank_mask |= rb;
         }
         let eq_rhs_rank_mask = digit_rank_mask | model.rank_bit[idx_of(b'-')];
         let gt_rank_bit = model.rank_bit[idx_of(b'>')];
@@ -2664,9 +2664,7 @@ fn enum_exprs_rec<const PRUNE_SCORE: bool, C: ExprConsumer>(
                     }
                 }
             }
-            for k in idx..target_len {
-                params.expr[k] = b')';
-            }
+            params.expr[idx..target_len].fill(b')');
             let slice = &params.expr[..target_len];
             let has_floor = (next_mask & BIT_OPEN_FLOOR) != 0;
             let has_div = (next_mask & BIT_DIV) != 0;
